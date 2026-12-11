@@ -2913,7 +2913,7 @@ index 994045e..d251219 100644
          expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
          cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(), experts.size() * sizeof(InkExpertDev))});
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..d12ddb1 100644
+index 9e4584d..5928623 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,13 +17,19 @@
@@ -2982,7 +2982,15 @@ index 9e4584d..d12ddb1 100644
      // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
      static constexpr int kMoePfMinM = 128;
      vk::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
-@@ -257,7 +282,111 @@ struct InkVulkanRunner {
+@@ -214,6 +239,7 @@ struct InkVulkanRunner {
+     // 40 SWA visits -> ring [max_slots, swa_ring, 8, 128] FP16 per SWA visit
+     // 8 Global visits -> linear [max_slots, max_ctx, 8, 128] FP16 per Global visit
+     std::vector<vk::Buffer> kv_k;        // [48]
++    vk::Buffer kv_arena_, aux_arena_;  // wakeup #55 arenas backing kv_k/sc_* views
+     std::vector<vk::Buffer> kv_v;        // [48]
+     std::vector<int> visit_kv_stride;     // [48]: swa_ring for SWA, max_ctx for global
+ 
+@@ -257,7 +283,111 @@ struct InkVulkanRunner {
      vk::Buffer b_q, b_k_raw, b_v_raw, b_k, b_v, b_r, b_kd_taps, b_vd_taps;
      vk::Buffer b_sinks, b_gate_attn, b_attn_out, b_attn_part_o, b_attn_part_ml, b_wo_raw, b_wo;
      vk::Buffer b_mlp_in, b_r_logits, b_topk_idx, b_topk_w;
@@ -3094,7 +3102,7 @@ index 9e4584d..d12ddb1 100644
      vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
      vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
      vk::Buffer b_taps4;                   // [4, max_batch, 2304] for DSpark taps [5, 23, 41, 48]
-@@ -290,6 +419,8 @@ struct InkVulkanRunner {
+@@ -290,6 +420,8 @@ struct InkVulkanRunner {
          int cand_k = 0;
          bool operator==(const OutShape&) const = default;
      };
@@ -3103,7 +3111,7 @@ index 9e4584d..d12ddb1 100644
      // Tape recorded for the predicted next decode step (see overlap_ok).
      vk::Context::Recorded pending_;
      InkBatchStep pending_step_;
-@@ -332,14 +463,19 @@ struct InkVulkanRunner {
+@@ -332,14 +464,19 @@ struct InkVulkanRunner {
          use_dspark = enable_dspark && !want_df2 && m.man.c.has_dspark;
          use_dflash2 = false;
  
@@ -3124,7 +3132,7 @@ index 9e4584d..d12ddb1 100644
          p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
          // RADV binds the INK_Q8ROW_VEC build (+3-4% RX 9070; ~0.5% slower on Borealis). The vec kernel
          // self-guards: K%4!=0 rows take its in-kernel scalar fallback, so no dispatch-side K check is
-@@ -369,10 +505,38 @@ struct InkVulkanRunner {
+@@ -369,10 +506,38 @@ struct InkVulkanRunner {
          p_moe_dn        = cx->pipeline(lib_moe, "ink_moe_dn");
          const bool moe_pf8 = is_apple10 || is_nvidia || cx->device_name().find("GFX1201") != std::string::npos;
          p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
@@ -3163,16 +3171,94 @@ index 9e4584d..d12ddb1 100644
          p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
          p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
          p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");
-@@ -616,7 +780,7 @@ struct InkVulkanRunner {
+@@ -611,28 +776,73 @@ struct InkVulkanRunner {
+ 
+         size_t kv_bytes_tot = 0, sc_bytes_tot = 0;
+         const size_t kv_elem_bytes = kv_is_fp8 ? 1ul : sizeof(uint16_t);
++        // Arena carve (wakeup #55): one alloc per pool instead of ~480
++        // alloc_device calls (~0.46s of driver alloc latency). Views are
++        // offset bindings into kv_arena_/aux_arena_. Escape: INK_VK_NO_KV_ARENA=1.
++        const bool kv_arena_on = !std::getenv("INK_VK_NO_KV_ARENA");
++        const auto align256 = [](size_t x) { return (x + 255) & ~(size_t)255; };
++        size_t kv_off = 0, aux_off = 0;
++        if (kv_arena_on) {
++            size_t kv_tot = 0, aux_tot = 0;
++            for (int v = 0; v < c.n_visits; ++v) {
++                const int ip = c.phys_for_visit(v);
++                const int stride = c.is_swa[ip] ? swa_ring : max_ctx;
++                kv_tot += 2 * align256((size_t)max_slots * stride * c.n_kv * c.head_dim * kv_elem_bytes);
++                const size_t tkvb0 = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
++                const size_t sckv0 = (size_t)max_slots * 3 * (c.n_kv * c.head_dim) * sizeof(float);
++                const size_t scd0  = (size_t)max_slots * 3 * c.hidden * sizeof(float);
++                aux_tot += 2 * align256(tkvb0) + 2 * align256(sckv0) + 2 * align256(scd0)
++                         + 2 * align256(32ul * (c.n_kv * c.head_dim) * sizeof(float))
++                         + 2 * align256(32ul * c.hidden * sizeof(float));
++            }
++            kv_arena_ = cx->alloc_device(kv_tot + align256(2 * (size_t)max_slots * max_ctx * c.n_kv * c.head_dim * kv_elem_bytes));
++            aux_arena_ = cx->alloc_device(aux_tot + align256(2 * (size_t)max_slots * 3 * c.hidden * sizeof(float)));
++        }
++        std::vector<size_t> kv_bounds, aux_bounds;
++        if (kv_arena_on) { kv_bounds = cx->arena_sub_bounds(kv_arena_); aux_bounds = cx->arena_sub_bounds(aux_arena_); }
++        auto pad_to_bound = [](size_t& off, size_t bytes, const std::vector<size_t>& b) {
++            for (size_t end : b) if (off < end && off + bytes > end) { off = end; return; }
++        };
++        auto kv_view = [&](size_t n) { pad_to_bound(kv_off, n, kv_bounds); vk::Buffer r = cx->arena_view(kv_arena_, kv_off, n); kv_off += align256(n); return r; };
++        auto aux_view = [&](size_t n) { pad_to_bound(aux_off, n, aux_bounds); vk::Buffer r = cx->arena_view(aux_arena_, aux_off, n); aux_off += align256(n); return r; };
+         for (int v = 0; v < c.n_visits; ++v) {
+             const int ip = c.phys_for_visit(v);
              const int stride = c.is_swa[ip] ? swa_ring : max_ctx;
              visit_kv_stride[v] = stride;
              const size_t kvb = (size_t)max_slots * stride * c.n_kv * c.head_dim * kv_elem_bytes;
 -            kv_k[v] = cx->alloc_device(kvb);
-+                    kv_k[v] = cx->alloc_device(kvb);
-             kv_v[v] = cx->alloc_device(kvb);
+-            kv_v[v] = cx->alloc_device(kvb);
              kv_bytes_tot += 2 * kvb;
              const size_t tkvb = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
-@@ -685,12 +849,62 @@ struct InkVulkanRunner {
+-            tree_k[v] = cx->alloc_device(tkvb);
+-            tree_v[v] = cx->alloc_device(tkvb);
+-
+             const size_t sc_kv = (size_t)max_slots * 3 * (c.n_kv * c.head_dim) * sizeof(float);
+             const size_t sc_d  = (size_t)max_slots * 3 * c.hidden * sizeof(float);
+-            sc_hist_k[v]    = cx->alloc_device(sc_kv);
+-            sc_hist_v[v]    = cx->alloc_device(sc_kv);
+-            sc_hist_attn[v] = cx->alloc_device(sc_d);
+-            sc_hist_mlp[v]  = cx->alloc_device(sc_d);
+-            sc_ring_k[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
+-            sc_ring_v[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
+-            sc_ring_attn[v] = cx->alloc_device(32ul * c.hidden * sizeof(float));
+-            sc_ring_mlp[v]  = cx->alloc_device(32ul * c.hidden * sizeof(float));
++            if (kv_arena_on) {
++                kv_k[v] = kv_view(kvb);
++                kv_v[v] = kv_view(kvb);
++                tree_k[v] = aux_view(tkvb);
++                tree_v[v] = aux_view(tkvb);
++                sc_hist_k[v] = aux_view(sc_kv);
++                sc_hist_v[v] = aux_view(sc_kv);
++                sc_hist_attn[v] = aux_view(sc_d);
++                sc_hist_mlp[v] = aux_view(sc_d);
++                const size_t sck = 32ul * (c.n_kv * c.head_dim) * sizeof(float);
++                const size_t scdd = 32ul * c.hidden * sizeof(float);
++                sc_ring_k[v] = aux_view(sck);
++                sc_ring_v[v] = aux_view(sck);
++                sc_ring_attn[v] = aux_view(scdd);
++                sc_ring_mlp[v] = aux_view(scdd);
++            } else {
++                kv_k[v] = cx->alloc_device(kvb);
++                kv_v[v] = cx->alloc_device(kvb);
++                tree_k[v] = cx->alloc_device(tkvb);
++                tree_v[v] = cx->alloc_device(tkvb);
++                sc_hist_k[v]    = cx->alloc_device(sc_kv);
++                sc_hist_v[v]    = cx->alloc_device(sc_kv);
++                sc_hist_attn[v] = cx->alloc_device(sc_d);
++                sc_hist_mlp[v]  = cx->alloc_device(sc_d);
++                sc_ring_k[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
++                sc_ring_v[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
++                sc_ring_attn[v] = cx->alloc_device(32ul * c.hidden * sizeof(float));
++                sc_ring_mlp[v]  = cx->alloc_device(32ul * c.hidden * sizeof(float));
++            }
+             sc_bytes_tot += 2 * sc_kv + 2 * sc_d;
+         }
+         // one slot's short-conv snapshot (snapshot_slot / restore_slot) stages through this
+@@ -685,12 +895,62 @@ struct InkVulkanRunner {
          b_r_logits  = cx->alloc_device(MB * c.n_experts * 4);
          b_topk_idx  = cx->alloc_device(MB * c.top_k * 4);
          b_topk_w    = cx->alloc_device(MB * c.top_k * 4);
@@ -3235,7 +3321,7 @@ index 9e4584d..d12ddb1 100644
          b_moe_h     = cx->alloc_device(MB * c.top_k * c.inter * 4);
          b_moe_yp    = cx->alloc_device(MB * c.top_k * D * 4);
          b_moe_raw   = cx->alloc_device(MB * D * 4);
-@@ -1126,6 +1340,7 @@ struct InkVulkanRunner {
+@@ -1126,6 +1386,7 @@ struct InkVulkanRunner {
                  m5.active ? (m5.exact ? "EXACT" : "FAST") : "OFF",
                  kv_bytes_tot / (1024.0 * 1024.0), sc_bytes_tot / (1024.0 * 1024.0),
                  cx->allocated() / (1024.0 * 1024.0 * 1024.0));
@@ -3243,7 +3329,7 @@ index 9e4584d..d12ddb1 100644
          return true;
      }
  
-@@ -1230,6 +1445,17 @@ struct InkVulkanRunner {
+@@ -1230,6 +1491,17 @@ struct InkVulkanRunner {
                  d.p = &p_lin_bf16_mv;
                  d.grid[0] = (uint32_t)((N + 15) / 16);
                  d.tg[0] = 256;
@@ -3261,7 +3347,7 @@ index 9e4584d..d12ddb1 100644
              } else {
                  // vk V1: generic mv kernel covers any M (mm path unported).
                  d.p = &p_lin_bf16_mv;
-@@ -1252,7 +1478,19 @@ struct InkVulkanRunner {
+@@ -1252,7 +1524,19 @@ struct InkVulkanRunner {
                  d.tg[0] = 256;
              }
          } else if (ti.fmt == FMT_F32) {
@@ -3282,7 +3368,7 @@ index 9e4584d..d12ddb1 100644
                  d.p = &p_lin_f32;
                  d.grid[0] = (uint32_t)((N + 3) / 4);
                  d.grid[1] = (uint32_t)((M + 3) / 4);
-@@ -1364,6 +1602,69 @@ struct InkVulkanRunner {
+@@ -1364,6 +1648,69 @@ struct InkVulkanRunner {
      }
  
      double exec_dispatches(const std::vector<vk::Dispatch>& ds) {
@@ -3352,7 +3438,7 @@ index 9e4584d..d12ddb1 100644
          if (m5.active && m5.use_flat_tape) {
              flat_ds_.clear();
              if (flat_ds_.capacity() < ds.size()) flat_ds_.reserve(ds.size());
-@@ -1386,6 +1687,224 @@ struct InkVulkanRunner {
+@@ -1386,6 +1733,224 @@ struct InkVulkanRunner {
          return cx->run_graph(ds);
      }
  
@@ -3577,7 +3663,7 @@ index 9e4584d..d12ddb1 100644
      void push_f32_to_f16(std::vector<vk::Dispatch>& ds, const vk::Arg& src, const vk::Arg& dst, int n_floats, bool barrier = true) {
          vk::Dispatch d;
          d.barrier = barrier;
-@@ -2245,7 +2764,7 @@ struct InkVulkanRunner {
+@@ -2245,7 +2810,7 @@ struct InkVulkanRunner {
  
              // Router (exact FP32!) + Top-8 (+ fused M==1 moe_plan -> kills 48 barriers!) + MoE
              push_trunk_linear(ds, p + ".mlp.gate.weight", vk::Arg::B(b_mlp_in), vk::Arg::B(b_r_logits), M, -1, true, true);
@@ -3586,7 +3672,7 @@ index 9e4584d..d12ddb1 100644
              const bool layer_has_gguf = (((layer_gu_mask[ip] | layer_dn_mask[ip]) & (1u << FMT_GGUF_RAW)) != 0);
              const int mpp_moe_min_m = [&]() {
                  if (m5.active) {
-@@ -2416,9 +2935,12 @@ struct InkVulkanRunner {
+@@ -2416,9 +2981,12 @@ struct InkVulkanRunner {
                      vk::Dispatch d;
                      d.p = &p_router_topk8_plan_m1; d.grid[0] = 1; d.tg[0] = 128;
                      d.args = {vk::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
@@ -3601,7 +3687,7 @@ index 9e4584d..d12ddb1 100644
                      ds.push_back(std::move(d));
                  } else {
                      {
-@@ -2432,13 +2954,13 @@ struct InkVulkanRunner {
+@@ -2432,13 +3000,13 @@ struct InkVulkanRunner {
                          int P = M * c.top_k;
                          vk::Dispatch d;
                          d.p = &p_moe_plan; d.grid[0] = 1; d.tg[0] = 128;
@@ -3617,7 +3703,7 @@ index 9e4584d..d12ddb1 100644
                  if (use_moe_mm) {
                      {
                          vk::Dispatch d;
-@@ -2446,7 +2968,7 @@ struct InkVulkanRunner {
+@@ -2446,7 +3014,7 @@ struct InkVulkanRunner {
                              : (layer_homog_gu[ip] == 16) ? &p_moe_gu_mm_mx8 : &p_moe_gu_mm_gen;
                          d.ind_off = 8 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -3626,7 +3712,7 @@ index 9e4584d..d12ddb1 100644
                                    vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                    vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
                                    mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2458,7 +2980,7 @@ struct InkVulkanRunner {
+@@ -2458,7 +3026,7 @@ struct InkVulkanRunner {
                              : (layer_homog_dn[ip] == 16) ? &p_moe_dn_mm_mx8 : &p_moe_dn_mm_gen;
                          d.ind_off = 8 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -3635,7 +3721,7 @@ index 9e4584d..d12ddb1 100644
                                    vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                    vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                    mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2475,7 +2997,7 @@ struct InkVulkanRunner {
+@@ -2475,7 +3043,7 @@ struct InkVulkanRunner {
                              d.barrier = first; first = false;
                              d.p = &p_moe_gu_rco[ri]; d.ind_off = 5 * sizeof(uint32_t);
                              d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -3644,7 +3730,7 @@ index 9e4584d..d12ddb1 100644
                                        vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                        vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
                                        mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2484,12 +3006,48 @@ struct InkVulkanRunner {
+@@ -2484,12 +3052,48 @@ struct InkVulkanRunner {
                      } else {
                          vk::Dispatch d;
                          // vk V1: generic situ kernel covers every codec.
@@ -3695,7 +3781,7 @@ index 9e4584d..d12ddb1 100644
                          ds.push_back(std::move(d));
                      }
                      if (m5.active && !m5.exact && layer_all_rco_dn[ip]) {
-@@ -2500,7 +3058,7 @@ struct InkVulkanRunner {
+@@ -2500,7 +3104,7 @@ struct InkVulkanRunner {
                              d.barrier = first; first = false;
                              d.p = &p_moe_dn_rco[ri]; d.ind_off = 5 * sizeof(uint32_t);
                              d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -3704,7 +3790,7 @@ index 9e4584d..d12ddb1 100644
                                        vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                        vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                        mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2511,10 +3069,46 @@ struct InkVulkanRunner {
+@@ -2511,10 +3115,46 @@ struct InkVulkanRunner {
                          // vk V1: generic situ dn kernel covers every codec.
                          d.p = M == 1 ? &p_moe_dn_m1 : M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn; d.ind_off = 2 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -3752,7 +3838,7 @@ index 9e4584d..d12ddb1 100644
                          ds.push_back(std::move(d));
                      }
                  }
-@@ -2931,7 +3525,7 @@ struct InkVulkanRunner {
+@@ -2931,7 +3571,7 @@ struct InkVulkanRunner {
          const int D = c.hidden;
          const int M_stride = M * D;
          const bool is_tree = step.is_tree;
@@ -3761,7 +3847,7 @@ index 9e4584d..d12ddb1 100644
          const OutShape shape{logits_out != nullptr, argmax_out != nullptr, cand_out ? cand_out->K : 0};
          std::vector<vk::Dispatch> ds;
          std::vector<size_t> visit_marks;
-@@ -3035,7 +3629,11 @@ struct InkVulkanRunner {
+@@ -3035,7 +3675,11 @@ struct InkVulkanRunner {
              fprintf(stderr, "[dump argmax] %d %d %d %d\n", ai[0], ai[1], ai[2], ai[3]);
              return true;
          }
@@ -3774,7 +3860,7 @@ index 9e4584d..d12ddb1 100644
              if (!tape.cb) tape = cx->record_graph(ds);
              cx->submit(tape);
              InkBatchStep next = step;
-@@ -3097,6 +3695,32 @@ struct InkVulkanRunner {
+@@ -3097,6 +3741,32 @@ struct InkVulkanRunner {
              }
          }
  
@@ -7286,7 +7372,7 @@ new file mode 100644
 index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..fc8b0a8 100644
+index 73e1762..e9db793 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
 @@ -16,6 +16,8 @@
@@ -7298,7 +7384,15 @@ index 73e1762..fc8b0a8 100644
  #include <sstream>
  #include <unordered_map>
  
-@@ -81,6 +83,18 @@ struct Context::Impl {
+@@ -57,6 +59,7 @@ struct BufferImpl {
+     uint32_t mem_type = UINT32_MAX; // memory type index for owned+imported mem
+     bool pool_sub = false;          // mem is the shared spill pool: never freed here
+     std::vector<BufferImpl*> subs;  // chunked wrap > maxStorageBufferRange
++    VkDeviceSize base_off = 0;      // arena_view: descriptor offset of this view
+ };
+ 
+ struct PipelineImpl {
+@@ -81,6 +84,18 @@ struct Context::Impl {
      VkQueue queue = VK_NULL_HANDLE;
      uint32_t qfamily = 0;
      VkCommandPool pool = VK_NULL_HANDLE;
@@ -7317,7 +7411,7 @@ index 73e1762..fc8b0a8 100644
      VkPhysicalDeviceProperties props{};
      VkPhysicalDeviceMemoryProperties mem_props{};
      std::vector<VkDeviceSize> heap_budget;  // VK_EXT_memory_budget (or heap size)
-@@ -92,6 +106,9 @@ struct Context::Impl {
+@@ -92,6 +107,9 @@ struct Context::Impl {
                                              // weights stream cannot over-commit)
      VkDeviceSize max_storage_range = 0;
      bool coopmat = false;
@@ -7327,7 +7421,7 @@ index 73e1762..fc8b0a8 100644
      uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
      uint32_t device_local_host_visible_type = UINT32_MAX;
      uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
-@@ -161,6 +178,75 @@ static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
+@@ -161,6 +179,75 @@ static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
      return s;
  }
  
@@ -7403,7 +7497,7 @@ index 73e1762..fc8b0a8 100644
  Context::Context() : impl_(new Impl) {
      Impl& i = *impl_;
      VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-@@ -238,6 +324,23 @@ Context::Context() : impl_(new Impl) {
+@@ -238,6 +325,23 @@ Context::Context() : impl_(new Impl) {
      for (uint32_t q = 0; q < n_qf; ++q)
          if (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT) { i.qfamily = q; break; }
      qci.queueFamilyIndex = i.qfamily;
@@ -7427,7 +7521,7 @@ index 73e1762..fc8b0a8 100644
  
      const char* dev_exts[] = {
  #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
-@@ -254,8 +357,8 @@ Context::Context() : impl_(new Impl) {
+@@ -254,8 +358,8 @@ Context::Context() : impl_(new Impl) {
  #endif
      };
      VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -7438,7 +7532,7 @@ index 73e1762..fc8b0a8 100644
      std::vector<const char*> have_exts;
      bool budget_ext = false;
      {
-@@ -300,6 +403,12 @@ Context::Context() : impl_(new Impl) {
+@@ -300,6 +404,12 @@ Context::Context() : impl_(new Impl) {
      bool ssc_ext = false;
      for (const char* h : have_exts) ssc_ext = ssc_ext || std::strcmp(h, "VK_EXT_subgroup_size_control") == 0;
      if (ssc_ext) { sscf.pNext = f2.pNext; f2.pNext = &sscf; }
@@ -7451,7 +7545,7 @@ index 73e1762..fc8b0a8 100644
      vkGetPhysicalDeviceFeatures2(i.phys, &f2);
      // The chain now holds every feature the device offers and is enabled as is
      // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
-@@ -333,6 +442,7 @@ Context::Context() : impl_(new Impl) {
+@@ -333,6 +443,7 @@ Context::Context() : impl_(new Impl) {
      defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
          i.coopmat = cm.cooperativeMatrix == VK_TRUE;
  #endif
@@ -7459,7 +7553,7 @@ index 73e1762..fc8b0a8 100644
          VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh{
              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
          VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-@@ -346,6 +456,8 @@ Context::Context() : impl_(new Impl) {
+@@ -346,6 +457,8 @@ Context::Context() : impl_(new Impl) {
          fprintf(stderr, "strata-vk: subgroupSizeControl=%u fullSubgroups=%u (env STRATA_VK_W32)\n",
                  (unsigned)i.sg_size_control, (unsigned)i.full_subgroups);
      }
@@ -7468,7 +7562,7 @@ index 73e1762..fc8b0a8 100644
      i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
      i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
      i.heap_reserve.assign(i.mem_props.memoryHeapCount, 0);
-@@ -421,20 +533,40 @@ Context::Context() : impl_(new Impl) {
+@@ -421,20 +534,40 @@ Context::Context() : impl_(new Impl) {
      pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
      pci.queueFamilyIndex = i.qfamily;
      vk_check(vkCreateCommandPool(i.dev, &pci, nullptr, &i.pool), "vkCreateCommandPool");
@@ -7512,7 +7606,7 @@ index 73e1762..fc8b0a8 100644
          for (auto* b : impl_->bufs) {
              vkDestroyBuffer(impl_->dev, b->buf, nullptr);
              if (b->mem && !b->pool_sub) vkFreeMemory(impl_->dev, b->mem, nullptr);
-@@ -443,14 +575,17 @@ Context::~Context() {
+@@ -443,14 +576,17 @@ Context::~Context() {
              delete b;
          }
          if (impl_->spill_pools.size()) {
@@ -7530,7 +7624,7 @@ index 73e1762..fc8b0a8 100644
      }
      if (impl_->inst) vkDestroyInstance(impl_->inst, nullptr);
      delete impl_;
-@@ -458,6 +593,7 @@ Context::~Context() {
+@@ -458,6 +594,7 @@ Context::~Context() {
  
  std::string Context::device_name() const { return impl_->props.deviceName; }
  bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
@@ -7538,7 +7632,7 @@ index 73e1762..fc8b0a8 100644
  int Context::gpu_core_count() const { return 0; }  // vendor-specific; fill per-device
  uint64_t Context::physical_memory_bytes() const {
      return (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
-@@ -503,6 +639,22 @@ uint64_t Context::vram_free() const {
+@@ -503,6 +640,22 @@ uint64_t Context::vram_free() const {
      return best;
  }
  
@@ -7561,7 +7655,7 @@ index 73e1762..fc8b0a8 100644
  // A memory type whose heap cannot hold  bytes is never the right pick: on small-BAR
  // dGPUs the DEVICE_LOCAL|HOST_VISIBLE heap is a few hundred MiB of aperture, not UMA.
  // Gate on the driver-reported heap budget (VK_EXT_memory_budget where present) minus
-@@ -740,7 +892,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -740,7 +893,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
          uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
          if (h < i.heap_budget.size() &&
              req.size > i.heap_budget[h] - i.heap_used[h])
@@ -7570,7 +7664,7 @@ index 73e1762..fc8b0a8 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && !i.host_import_broken &&
          i.get_mem_host_ptr_props &&
-@@ -933,7 +1085,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -933,7 +1086,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  vkGetBufferMemoryRequirements(i.dev, pb->buf, &preq);
                  uint32_t pt = UINT32_MAX;
                  bool pbound_ = false;
@@ -7580,7 +7674,7 @@ index 73e1762..fc8b0a8 100644
                      pt = pick_mem_type(i, preq.memoryTypeBits, preq.size);
                      if (pt != UINT32_MAX) {
                          VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-@@ -954,11 +1108,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -954,11 +1109,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                              pbound_ = true;
                              break;
                          }
@@ -7605,7 +7699,7 @@ index 73e1762..fc8b0a8 100644
                      drain.refuse();
                      if (drain.expired())
                          break;
-@@ -990,6 +1157,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -990,6 +1158,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  r2.chunks->push_back(pb);
              }
              if (pieces_ok && r2.chunks->size() == (size_t)n_pieces) {
@@ -7619,7 +7713,7 @@ index 73e1762..fc8b0a8 100644
                  // Committed progress only: a kept tier clears the drain
                  // window. Rolled-back tiers above never touch it, so the
                  // 120 s budget bounds the whole call tree.
-@@ -1082,6 +1256,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1082,6 +1257,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  return r;
              }
          }
@@ -7639,7 +7733,7 @@ index 73e1762..fc8b0a8 100644
          fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type with a big enough heap");
      }
      vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
-@@ -1099,6 +1286,70 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1099,6 +1287,117 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
      return r;
  }
  
@@ -7648,6 +7742,53 @@ index 73e1762..fc8b0a8 100644
 +// aperture) -- memcpy into the aperture runs ~3GB/s vs ~15GB/s into
 +// RAM, and the DMA engine then reads RAM at PCIe speed. Falls back
 +// to alloc() when no suitable RAM type exists (UMA stacks).
++Buffer Context::arena_view(Buffer& arena, size_t off, size_t bytes) {
++    BufferImpl* ai = (BufferImpl*)arena.handle;
++    if (!ai)
++        fatal("arena_view", "null arena");
++    // Resolve the view start to (sub impl, local offset), mirroring run_graph's
++    // chunked resolve: a chunk-halved/mirrored arena has several VkBuffers.
++    BufferImpl* base = ai;
++    VkDeviceSize local = (VkDeviceSize)off;
++    if (arena.chunks && !arena.chunks->empty()) {
++        size_t idx = arena.stride ? off / arena.stride : 0;
++        if (idx >= arena.chunks->size())
++            fatal("arena_view", "view past arena end");
++        base = (BufferImpl*)(*arena.chunks)[idx];
++        local = (VkDeviceSize)(off - idx * arena.stride);
++        if (local + bytes > base->size)
++            fatal("arena_view", "view straddles sub-chunk bound (pad carve to arena_sub_bounds)");
++    } else {
++        if (!ai->buf || off + bytes > ai->size)
++            fatal("arena_view", "view past arena end");
++    }
++    BufferImpl* v = new BufferImpl;
++    v->buf = base->buf;
++    v->mem = VK_NULL_HANDLE;
++    v->pool_sub = true;  // shared mem: free() must never release it
++    v->base_off = local;
++    v->size = local + (VkDeviceSize)bytes;  // binding range = size - local
++    Buffer r;
++    r.handle = v;
++    r.bytes = bytes;
++    return r;
++}
++
++std::vector<size_t> Context::arena_sub_bounds(Buffer& arena) {
++    std::vector<size_t> out;
++    BufferImpl* ai = (BufferImpl*)arena.handle;
++    if (arena.chunks && !arena.chunks->empty()) {
++        size_t acc = 0;
++        for (void* cp : *arena.chunks) {
++            acc += (size_t)((BufferImpl*)cp)->size;
++            out.push_back(acc);
++        }
++    } else if (ai) {
++        out.push_back((size_t)ai->size);
++    }
++    return out;
++}
++
 +Buffer Context::alloc_staging(size_t bytes) {
 +    Impl& i = *impl_;
 +    BufferImpl* b = new BufferImpl;
@@ -7710,7 +7851,7 @@ index 73e1762..fc8b0a8 100644
  // DEVICE_LOCAL buffer for GPU-only data (KV, scratch, workspace). Zeroed via
  // vkCmdFillBuffer on the device queue; .ptr is null — callers must not touch it.
  // On UMA-only devices (no pure DEVICE_LOCAL heap) falls back to alloc().
-@@ -1140,7 +1391,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1140,7 +1439,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
          if (hidx < i.heap_budget.size() &&
              req.size > i.heap_budget[hidx] - i.heap_used[hidx])
@@ -7719,7 +7860,7 @@ index 73e1762..fc8b0a8 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && vram_only) {
          vkDestroyBuffer(i.dev, b->buf, nullptr);
-@@ -1211,26 +1462,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1211,26 +1510,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
                  }
                  if (pool_ok) continue;
              }
@@ -7771,7 +7912,7 @@ index 73e1762..fc8b0a8 100644
                  if (ch < i.heap_used.size()) i.heap_used[ch] += creq.size;
              }
              subs.push_back(cb);
-@@ -1861,6 +2125,9 @@ void Context::free(Buffer& b) {
+@@ -1861,6 +2173,9 @@ void Context::free(Buffer& b) {
  
  void Context::transfer(const std::vector<Transfer>& ops) {
      Impl& i = *impl_;
@@ -7781,7 +7922,7 @@ index 73e1762..fc8b0a8 100644
      std::vector<const Transfer*> gpu;
      size_t staged = 0;
      for (const Transfer& t : ops) {
-@@ -1881,7 +2148,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1881,7 +2196,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      if (gpu.empty()) return;
  
      const bool own_stage = staged > xfer_stage_.bytes;
@@ -7800,7 +7941,7 @@ index 73e1762..fc8b0a8 100644
      // Chunked buffers (host mirror, split wrap) are one VkBuffer per piece; walk
      // [off, off+n) piece by piece with the same index rule as run_graph's resolve.
      auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
-@@ -1982,7 +2259,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1982,7 +2307,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      si.commandBufferCount = 1;
      si.pCommandBuffers = &cb;
      vk_check(vkQueueSubmit(i.queue, 1, &si, f), "transfer submit");
@@ -7810,7 +7951,7 @@ index 73e1762..fc8b0a8 100644
      vkDestroyFence(i.dev, f, nullptr);
      vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
      at = 0;
-@@ -1990,14 +2269,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1990,14 +2317,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
          if (t->kind == Transfer::Read) stage_rw(false, at, t->host_dst, t->n);
          if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
      }
@@ -7968,7 +8109,7 @@ index 73e1762..fc8b0a8 100644
  }
  
  int Context::compile(const std::vector<std::string>& files, const std::string& prelude,
-@@ -2285,7 +2705,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
+@@ -2285,7 +2753,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
              ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
      }
      ci.layout = p->layout;
@@ -7977,7 +8118,7 @@ index 73e1762..fc8b0a8 100644
               "vkCreateComputePipelines");
      Pipeline r; r.handle = p; r.name = fn;
      r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;
-@@ -2311,6 +2731,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
+@@ -2311,6 +2779,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
  }
  
  double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
@@ -8019,7 +8160,7 @@ index 73e1762..fc8b0a8 100644
      Recorded r = record_graph(ds, count);
      submit(r);
      return wait(r);
-@@ -2332,6 +2787,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2332,6 +2835,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
      vkBeginCommandBuffer(cb, &bi);
  
@@ -8034,7 +8175,7 @@ index 73e1762..fc8b0a8 100644
      // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
      // plus a COMPUTE_SHADER stamp after each; durations attribute to the
      // pipeline name after the fence.
-@@ -2365,6 +2828,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2365,6 +2876,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
              fatal("run_graph", "dispatch of unbound pipeline: " +
                                (d.p ? d.p->name : std::string("(null)")));
          require_fit(d);
@@ -8046,7 +8187,16 @@ index 73e1762..fc8b0a8 100644
          PipelineImpl* p = (PipelineImpl*)d.p->handle;
          if (d.barrier && k) {
              VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-@@ -2473,13 +2941,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2394,7 +2910,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+         auto resolve = [](const Buffer* b, size_t off,
+                           const BufferImpl*& impl, VkDeviceSize& local) {
+             impl = (const BufferImpl*)b->handle;
+-            local = off;
++            local = off + impl->base_off;
+             if (b->chunks && !b->chunks->empty()) {
+                 size_t idx = b->stride ? off / b->stride : 0;
+                 if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
+@@ -2473,13 +2989,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
                  key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
              }
              key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
@@ -8072,7 +8222,7 @@ index 73e1762..fc8b0a8 100644
              vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                      &dset, 0, nullptr);
          }
-@@ -2493,14 +2968,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2493,14 +3016,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          if (filltest) {
              for (const Arg& a : d.args)
                  if (a.buf) {
@@ -8100,7 +8250,7 @@ index 73e1762..fc8b0a8 100644
          else
              vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
          // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
-@@ -2538,10 +3022,57 @@ void Context::submit(Recorded& r) {
+@@ -2538,10 +3070,57 @@ void Context::submit(Recorded& r) {
      ++i.tapes_in_flight;
  }
  
@@ -8160,7 +8310,7 @@ index 73e1762..fc8b0a8 100644
      vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
      --i.tapes_in_flight;
      const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
-@@ -2552,9 +3083,13 @@ double Context::wait(Recorded& r) {
+@@ -2552,9 +3131,13 @@ double Context::wait(Recorded& r) {
                                ts.size() * sizeof(uint64_t), ts.data(),
                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
          const double period = i.props.limits.timestampPeriod;
@@ -8175,7 +8325,7 @@ index 73e1762..fc8b0a8 100644
          }
      }
      vkDestroyFence(i.dev, fence, nullptr);
-@@ -2563,6 +3098,31 @@ double Context::wait(Recorded& r) {
+@@ -2563,6 +3146,31 @@ double Context::wait(Recorded& r) {
      return gpu;
  }
  
@@ -8208,7 +8358,7 @@ index 73e1762..fc8b0a8 100644
      if (!r.cb) return;
      Impl& i = *impl_;
 diff --git a/engine/vulkan/src/vk_rt.h b/engine/vulkan/src/vk_rt.h
-index d329ea4..3d8bcba 100644
+index d329ea4..608f485 100644
 --- a/engine/vulkan/src/vk_rt.h
 +++ b/engine/vulkan/src/vk_rt.h
 @@ -111,6 +111,7 @@ struct Dispatch {
@@ -8232,15 +8382,23 @@ index d329ea4..3d8bcba 100644
      uint64_t max_buffer_length() const;          // maxStorageBufferRange
  
      // Runtime compile: .comp GLSL files (+ prelude defines) -> SPIR-V module
-@@ -192,6 +195,7 @@ public:
+@@ -192,7 +195,15 @@ public:
      Pipeline pipeline_uncached(int lib, const std::string& fn, const Constants& c);
  
      Buffer alloc(size_t bytes);                      // host-visible+coherent, zeroed
 +    Buffer alloc_staging(size_t bytes);              // host-RAM staging (fast memcpy in, DMA out); falls back to alloc()
      Buffer alloc_device(size_t bytes, bool vram_only = false);  // DEVICE_LOCAL, GPU-fill zeroed; .ptr=null
++    // Sub-view of an arena Buffer (wakeup #55): shares the arena VkBuffer;
++    // bindings resolve at off via BufferImpl::base_off. Views are unregistered:
++    // never free() them, never destroy the arena while views live.
++    Buffer arena_view(Buffer& arena, size_t off, size_t bytes);
++    // Cumulative end offset of each sub-chunk of an arena (1 entry if
++    // unchunked). Carve views so none straddles a bound in this list.
++    std::vector<size_t> arena_sub_bounds(Buffer& arena);
      // Zero-copy wrap of page-aligned host memory (VK_EXT_external_memory_host
      // or host-visible imported pointer). On asahi the UMA heap makes this the
-@@ -225,7 +229,21 @@ public:
+     // Metal shared-storage equivalent. Falls back to alloc+copy when the
+@@ -225,7 +236,21 @@ public:
          return {Transfer::Write, &dst, off, nullptr, 0, n, nullptr, src};
      }
      void transfer(const std::vector<Transfer>& ops);
@@ -8262,7 +8420,7 @@ index d329ea4..3d8bcba 100644
      uint64_t allocated() const { return allocated_; }
      // Metal-parity shims (Vulkan has no residency/family distinctions):
      Buffer alloc_untracked(size_t bytes) { return alloc(bytes); }
-@@ -255,6 +273,7 @@ public:
+@@ -255,6 +280,7 @@ public:
      Recorded record_graph(const std::vector<Dispatch>& ds, size_t count = (size_t)-1);
      void submit(Recorded& r);
      double wait(Recorded& r);
@@ -8270,7 +8428,7 @@ index d329ea4..3d8bcba 100644
      void discard(Recorded& r);
      double run_graph_flat(const FlatDispatch* ds, size_t count);
      // Second-queue async graph: same guarantee as run_graph_async.
-@@ -307,6 +326,7 @@ private:
+@@ -307,6 +333,7 @@ private:
      uint64_t allocated_ = 0;
      SegTiming seg_tm_;
      Buffer xfer_stage_;
