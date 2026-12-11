@@ -4103,3 +4103,9 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Expert cold read invariant to thread count (1/4/16 all ~4.65s) and to dispatch order (gid popularity vs di file order). dd probe after drop_caches: buffered sequential 3000MB = 5.38s, direct = 5.96s -> cold NVMe ramp ceiling ~0.5GB/s; mmap-fault expert reads at ~0.7GB/s already beat it. No software headroom via pread/io_uring expected.
 - Kept di-order dispatch (neutral warm, fp exact; sequential streams principled for other media). Escape STRATA_VK_EXPERT_GID_ORDER=1.
 - Cold-start verdict: 8.58s default cold / 7.96s pinned, warm 2.54s wall (gen1 incl. teardown). Remaining cold mass = SSD ramp on ~6.3GB of reads (sec1+experts), not software.
+
+## 2026-12-10 WAKEUP #76: persistent RowPool kills sec1-build spawn churn
+- Stamp split of gguf build: embed+unembed 0.07, norm copies 0.13, trunk loop 0.44 (serial-looking), sec1 assemble same. Per-tensor work was already parallel (par_ranges/pack_par) but spawned up to 15 threads per call across ~600 tensors.
+- ink2::RowPool (ink_q8f_pack.h): persistent workers, atomic chunk cursor, caller participates. par_ranges + ink_q8f_pack_par route through it. Escape STRATA_VK_NO_RANGE_POOL=1 (old spawn path).
+- Trunk loop 0.44->0.18s; manifest-open critical path -0.26s warm. pack_par pooling alone was neutral on top (frag path not churn-dominant).
+- Verified: bench512 fp golden both modes, suffix_edit IDENTICAL, zombies 0.

@@ -1,5 +1,5 @@
 diff --git a/engine/src/inkling2/ink_gguf_loader.h b/engine/src/inkling2/ink_gguf_loader.h
-index 5982bfb..c0700f8 100644
+index 5982bfb..3a56f0c 100644
 --- a/engine/src/inkling2/ink_gguf_loader.h
 +++ b/engine/src/inkling2/ink_gguf_loader.h
 @@ -10,6 +10,7 @@
@@ -10,10 +10,12 @@ index 5982bfb..c0700f8 100644
  #include <cmath>
  #include <cstdint>
  #include <cstdio>
-@@ -17,8 +18,11 @@
+@@ -17,8 +18,13 @@
  #include <filesystem>
  #include <map>
  #include <memory>
++#include <condition_variable>
++#include <functional>
 +#include <mutex>
  #include <set>
  #include <string>
@@ -22,7 +24,7 @@ index 5982bfb..c0700f8 100644
  #include <unordered_map>
  #include <vector>
  
-@@ -30,6 +34,7 @@
+@@ -30,6 +36,7 @@
  #include "strata/core/ink_names.hpp"
  #include "strata/core/mapped_pages.hpp"
  #include "ink_q8f_pack.h"
@@ -30,7 +32,7 @@ index 5982bfb..c0700f8 100644
  #include "strata/quant/dequant.hpp"
  #include "strata/quant/sk_codecs.hpp"
  
-@@ -314,6 +319,67 @@ inline bool extract_gguf_tokenizer_json(const std::string& shard0_path, std::str
+@@ -314,6 +321,70 @@ inline bool extract_gguf_tokenizer_json(const std::string& shard0_path, std::str
      return true;
  }
  
@@ -95,10 +97,13 @@ index 5982bfb..c0700f8 100644
 +    for (auto& th : pool) th.join();
 +}
 +
++
++using RowPool = ink2::RowPool;  // wakeup #76: defined in ink_q8f_pack.h
++
  }  // namespace gguf_detail
  
  struct GgufAdapter {
-@@ -324,7 +390,15 @@ struct GgufAdapter {
+@@ -324,7 +395,15 @@ struct GgufAdapter {
      bool is_rewrite_layout = false;  // true = llama.cpp master / Unsloth (blk.0.ffn_gate_up_exps.weight)
      bool is_merged_layout = false;   // true = merged mainline (#32694): rewrite names + per-block loop_msg_query & loop_*_ctrl_*
  
@@ -115,7 +120,7 @@ index 5982bfb..c0700f8 100644
      std::vector<strata::artifact::StrataExpertEntry> expert_dir;
  
      struct LayerExpertMeta {
-@@ -379,6 +453,8 @@ struct GgufAdapter {
+@@ -379,6 +458,8 @@ struct GgufAdapter {
      bool open_into(const std::string& path, ManifestT& m, std::vector<int>& dir_index_of,
                     std::vector<uint16_t>& vram_load_order, std::string& err,
                     bool keep_tokenizer = false, const std::string& explicit_dspark = "") {
@@ -124,7 +129,7 @@ index 5982bfb..c0700f8 100644
          try {
              model = std::make_unique<strata::GgufModel>(strata::GgufModel::open(path));
          } catch (const std::exception& e) {
-@@ -386,8 +462,39 @@ struct GgufAdapter {
+@@ -386,8 +467,39 @@ struct GgufAdapter {
              return false;
          }
  
@@ -164,7 +169,7 @@ index 5982bfb..c0700f8 100644
          if (!arch_v || (arch_v->s != "inkling2" && arch_v->s != "inkling2_loop")) {
              err = "GGUF architecture is '" + (arch_v ? arch_v->s : std::string("(missing)")) +
                    "', expected 'inkling2' or 'inkling2_loop'";
-@@ -493,14 +600,82 @@ struct GgufAdapter {
+@@ -493,14 +605,96 @@ struct GgufAdapter {
          }
  
          // 2. Assemble canonical Section 1 trunk tensors from GGUF
@@ -221,23 +226,37 @@ index 5982bfb..c0700f8 100644
 +        // llama.cpp load postmortem blames CPU repacking for slow starts --
 +        // rows are independent here: own dst slice, own scratch buffer).
 +        // fn(r0, r1) must be safe to run concurrently on disjoint ranges.
++        // Persistent pool (wakeup #76): spawn-per-call churn measured ~0.2s
++        // across ~600 sec1 tensors. Escape STRATA_VK_NO_RANGE_POOL=1.
++        static gguf_detail::RowPool row_pool([] {
++            unsigned nt = std::thread::hardware_concurrency();
++            if (nt == 0) nt = 1;
++            if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
++            nt = std::min<unsigned>(nt, 16);
++            return nt > 1 ? nt - 1 : 0;
++        }());
 +        auto par_ranges = [&](int64_t rows, int64_t cols, auto&& fn) {
 +            unsigned nt = std::thread::hardware_concurrency();
 +            if (nt == 0) nt = 1;
 +            if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
 +            nt = std::min<unsigned>(nt, 16);
 +            if (nt <= 1 || rows * cols < (1 << 20) || rows < 2) { fn((int64_t)0, rows); return; }
-+            nt = std::min<unsigned>(nt, (unsigned)rows);
-+            const int64_t chunk = (rows + (int64_t)nt - 1) / (int64_t)nt;
-+            std::vector<std::thread> pool;
-+            pool.reserve(nt - 1);
-+            for (unsigned t = 1; t < nt; ++t) {
-+                const int64_t r0 = (int64_t)t * chunk, r1 = std::min(rows, r0 + chunk);
-+                if (r0 >= r1) break;
-+                pool.emplace_back([&fn, r0, r1] { fn(r0, r1); });
++            if (std::getenv("STRATA_VK_NO_RANGE_POOL")) {
++                nt = std::min<unsigned>(nt, (unsigned)rows);
++                const int64_t chunk = (rows + (int64_t)nt - 1) / (int64_t)nt;
++                std::vector<std::thread> pool;
++                pool.reserve(nt - 1);
++                for (unsigned t = 1; t < nt; ++t) {
++                    const int64_t r0 = (int64_t)t * chunk, r1 = std::min(rows, r0 + chunk);
++                    if (r0 >= r1) break;
++                    pool.emplace_back([&fn, r0, r1] { fn(r0, r1); });
++                }
++                fn((int64_t)0, std::min(rows, chunk));
++                for (auto& th : pool) th.join();
++                return;
 +            }
-+            fn((int64_t)0, std::min(rows, chunk));
-+            for (auto& th : pool) th.join();
++            std::function<void(int64_t, int64_t)> f = fn;
++            row_pool.run(rows, (int64_t)nt * 4, f);
 +        };
 +
          auto add_f32 = [&](const std::string& canon_name, const std::vector<float>& vals, const std::vector<int64_t>& shape) {
@@ -251,7 +270,7 @@ index 5982bfb..c0700f8 100644
              TInfoT ti;
              ti.name = canon_name;
              ti.fmt = 101; // F_F32
-@@ -511,10 +686,10 @@ struct GgufAdapter {
+@@ -511,10 +705,10 @@ struct GgufAdapter {
          };
  
          auto add_bf16_from_f32 = [&](const std::string& canon_name, const std::vector<float>& vals, const std::vector<int64_t>& shape) {
@@ -265,7 +284,7 @@ index 5982bfb..c0700f8 100644
              for (size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
              TInfoT ti;
              ti.name = canon_name;
-@@ -529,23 +704,32 @@ struct GgufAdapter {
+@@ -529,23 +723,32 @@ struct GgufAdapter {
              const strata::TensorInfo* ti = nullptr;
              const uint8_t* ptr = tensor_ptr(*model, gguf_name, ti);
              if (!ti || !ptr) { err = "GGUF: missing tensor " + gguf_name; return false; }
@@ -308,7 +327,7 @@ index 5982bfb..c0700f8 100644
                  }
              }
              TInfoT out_ti;
-@@ -567,26 +751,39 @@ struct GgufAdapter {
+@@ -567,26 +770,39 @@ struct GgufAdapter {
              const size_t rbs = gguf_detail::gguf_row_bytes(ti->type, cols);
              if (rbs == 0) { err = "GGUF: unsupported dense type " + std::string(ti->type_name()) + " for " + gguf_name; return false; }
              const size_t nb = static_cast<size_t>(n_pad) * 4u + static_cast<size_t>(n_pad) * static_cast<size_t>(cols);
@@ -367,7 +386,7 @@ index 5982bfb..c0700f8 100644
              }
              TInfoT out_ti;
              out_ti.name = canon_name;
-@@ -614,22 +811,28 @@ struct GgufAdapter {
+@@ -614,22 +830,28 @@ struct GgufAdapter {
              const size_t nblk = static_cast<size_t>(cols / 32);
              const size_t nr = static_cast<size_t>(rows);
              const size_t nb = nr * nblk * 2 + nr * static_cast<size_t>(cols);
@@ -401,12 +420,12 @@ index 5982bfb..c0700f8 100644
 +                {
 +                    unsigned nt = std::thread::hardware_concurrency();
 +                    if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
-+                    ink2::ink_q8f_pack_par(ptr, nr, static_cast<size_t>(cols), out0, std::min(nt, 16u));
++                    ink2::ink_q8f_pack_par(ptr, nr, static_cast<size_t>(cols), out0, std::min(nt, 16u), &row_pool);
 +                }
              }
              TInfoT out_ti;
              out_ti.name = canon_name;
-@@ -683,6 +886,7 @@ struct GgufAdapter {
+@@ -683,6 +905,7 @@ struct GgufAdapter {
          } else if (!copy_mat_bf16("token_embd.weight", "model.llm.embed.weight", c.vocab_padded, D)) {
              return false;
          }
@@ -414,7 +433,15 @@ index 5982bfb..c0700f8 100644
          if (!copy_vec_f32("token_embd_norm.weight", "model.llm.embed_norm.weight", {D})) return false;
          if (compact_trunk) {
              // unembed -> FMT_Q8ROW (rows past the unpadded vocab are zero), the layout the runner's Q8_ROW unembed and argmax kernels read
-@@ -726,7 +930,7 @@ struct GgufAdapter {
+@@ -695,6 +918,7 @@ struct GgufAdapter {
+         if (!copy_vec_f32("output_norm.weight", "model.llm.norm.weight", {D})) return false;
+         if (!copy_vec_f32(nm("", "output_res_score.weight"), "model.llm.attn_res.output_query", {D})) return false;
+ 
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] gguf build: norm copies done %.2fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - _t_open);
+         const int core_len = c.core_end - c.core_start;
+         if (c.num_passes > 1 && core_len > 0) {
+             if (model->find("loop_res_query.weight")) {
+@@ -726,7 +950,7 @@ struct GgufAdapter {
          // Helper: load a ShortConv weight [C, 4] (lag 3..0) into raw unfolded canonical convention
          auto load_raw_conv = [&](const std::string& gname, int C, bool dynamic, std::vector<float>& out) -> bool {
              if (!read_tensor_f32(*model, gname, out, err)) return false;
@@ -423,7 +450,7 @@ index 5982bfb..c0700f8 100644
                  // PR #32187 folded residual + output scale into the weight; unfold to match canonical .strata/HF!
                  const float inv_sc = std::sqrt(static_cast<float>((dynamic ? 2 : 1) * c.sconv_k + 1));
                  for (int ch = 0; ch < C; ++ch) {
-@@ -828,7 +1032,7 @@ struct GgufAdapter {
+@@ -828,7 +1052,7 @@ struct GgufAdapter {
                      std::vector<float> kd, vd;
                      if (!read_tensor_f32(*model, nm(b, "shortconv_k_dyn.weight"), kd, err)) return false;
                      if (!read_tensor_f32(*model, nm(b, "shortconv_v_dyn.weight"), vd, err)) return false;
@@ -432,10 +459,11 @@ index 5982bfb..c0700f8 100644
                          // PR #32187 pre-multiplied dyn_proj by 1/sqrt(9) = 1/3; canonical unfolds by * 3.0!
                          for (float& x : kd) x *= 3.0f;
                          for (float& x : vd) x *= 3.0f;
-@@ -860,10 +1064,11 @@ struct GgufAdapter {
+@@ -860,10 +1084,12 @@ struct GgufAdapter {
              }
          }
  
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] gguf build: trunk loop done %.2fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - _t_open);
 +        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] gguf build: sec1 assemble done %.2fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - _t_open);
          // 3. Optional external DSpark drafter (either mtp.safetensors or dspark-*.gguf!)
          //    Auto-discover companion dspark-*.gguf / mtp.safetensors in the model directory when not explicitly provided.
@@ -445,7 +473,7 @@ index 5982bfb..c0700f8 100644
          if (dspark_file.empty()) {
              const size_t sep = path.find_last_of("/\\");
              const std::string dir_path = (sep != std::string::npos) ? path.substr(0, sep) : ".";
-@@ -893,7 +1098,7 @@ struct GgufAdapter {
+@@ -893,7 +1119,7 @@ struct GgufAdapter {
                  for (const auto& kv : dspark_st.st.tensors) {
                      int wfmt = detail::st_dtype_to_wfmt(kv.second.dtype);
                      if (wfmt < 0) continue;
@@ -454,7 +482,7 @@ index 5982bfb..c0700f8 100644
                      size_t nb = static_cast<size_t>(kv.second.end - kv.second.begin);
                      // norm weights, biases and fuse_weight are read as F32 by the drafter (the GGUF drafter path widens them too)
                      const bool widen = strata::core::ink_dspark_wants_f32(kv.first, kv.second.shape.size(), wfmt);
-@@ -901,13 +1106,13 @@ struct GgufAdapter {
+@@ -901,13 +1127,13 @@ struct GgufAdapter {
                          std::vector<uint8_t> narrow(nb);
                          if (!detail::read_slice_from_file(dspark_st.path, dspark_st.st.data_start + kv.second.begin,
                                                            narrow.data(), nb, err)) return false;
@@ -472,7 +500,7 @@ index 5982bfb..c0700f8 100644
                      }
                      TInfoT ti;
                      ti.name = strata::core::ink_dspark_name(kv.first);
-@@ -934,7 +1139,7 @@ struct GgufAdapter {
+@@ -934,7 +1160,7 @@ struct GgufAdapter {
                          std::string cn = map_dspark_name(t.name);
                          std::vector<int64_t> sh;
                          for (auto it = t.shape.rbegin(); it != t.shape.rend(); ++it) sh.push_back(static_cast<int64_t>(*it));
@@ -481,7 +509,7 @@ index 5982bfb..c0700f8 100644
                          size_t nb = v.size() * sizeof(uint16_t);
                          bool keep_f32 = (sh.size() <= 1 || cn == "fuse_weight" || cn.find("norm") != std::string::npos || cn.find("bias") != std::string::npos);
                          TInfoT ti;
-@@ -944,12 +1149,12 @@ struct GgufAdapter {
+@@ -944,12 +1170,12 @@ struct GgufAdapter {
                          ti.off = off;
                          if (keep_f32) {
                              nb = v.size() * sizeof(float);
@@ -498,7 +526,7 @@ index 5982bfb..c0700f8 100644
                              for (size_t k = 0; k < v.size(); ++k) dst[k] = f32_to_bf16(v[k]);
                              ti.fmt = 102;
                          }
-@@ -971,7 +1176,7 @@ struct GgufAdapter {
+@@ -971,7 +1197,7 @@ struct GgufAdapter {
                      m.dspark.present = false;
                      has_dspark_st = false;
                      dspark_gguf.reset();
@@ -507,7 +535,7 @@ index 5982bfb..c0700f8 100644
                  }
              }
          }
-@@ -988,6 +1193,9 @@ struct GgufAdapter {
+@@ -988,6 +1214,9 @@ struct GgufAdapter {
                  if (t.name.find("_exps") == std::string::npos)
                      strata::core::release_mapped_pages(model->shard(si).tensor_data(t), static_cast<size_t>(strata::tensor_payload_bytes(t)));
  
@@ -517,7 +545,7 @@ index 5982bfb..c0700f8 100644
          // 4. Index routed experts (NVFP4 -> lossless SF4 code_id=15; all other GGUF quants -> lossless GGUF_RAW code_id=20!)
          layers.assign(c.n_phys, LayerExpertMeta{});
          expert_dir.clear();
-@@ -1102,11 +1310,34 @@ struct GgufAdapter {
+@@ -1102,11 +1331,34 @@ struct GgufAdapter {
      }
  
      bool read_section1(std::vector<uint8_t>& out, std::string&) const {
@@ -553,7 +581,7 @@ index 5982bfb..c0700f8 100644
          if (dir_index >= expert_dir.size()) {
              err = "GGUF: expert dir_index out of bounds";
              return false;
-@@ -1114,12 +1345,13 @@ struct GgufAdapter {
+@@ -1114,12 +1366,13 @@ struct GgufAdapter {
          const int il = static_cast<int>(dir_index) / n_experts;
          const int e  = static_cast<int>(dir_index) % n_experts;
          const auto& lm = layers[il];
@@ -569,7 +597,7 @@ index 5982bfb..c0700f8 100644
              const size_t D = static_cast<size_t>(lm.hidden);
              const size_t F = static_cast<size_t>(lm.inter);
              const size_t src_gu_row_b = (D / 64) * 36;
-@@ -1130,7 +1362,7 @@ struct GgufAdapter {
+@@ -1130,7 +1383,7 @@ struct GgufAdapter {
                  : (lm.up_base + static_cast<size_t>(e) * lm.up_stride);
              const uint8_t* d_src = lm.dn_base + static_cast<size_t>(e) * lm.dn_stride;
  
@@ -578,7 +606,7 @@ index 5982bfb..c0700f8 100644
              uint8_t* w13_s = w13_p + (2 * F) * (D / 2);
              for (size_t j = 0; j < F; ++j) {
                  gguf_detail::repack_gguf_nvfp4_row_to_sf4(
-@@ -1145,7 +1377,7 @@ struct GgufAdapter {
+@@ -1145,7 +1398,7 @@ struct GgufAdapter {
                      static_cast<int64_t>(D));
              }
  
@@ -587,7 +615,7 @@ index 5982bfb..c0700f8 100644
              uint8_t* w2_s = w2_p + D * (F / 2);
              for (size_t r = 0; r < D; ++r) {
                  gguf_detail::repack_gguf_nvfp4_row_to_sf4(
-@@ -1166,20 +1398,20 @@ struct GgufAdapter {
+@@ -1166,20 +1419,20 @@ struct GgufAdapter {
          hdr.magic = 0x47475546u;
          hdr.gu_type = lm.gu_type;
          hdr.dn_type = lm.dn_type;
@@ -1328,14 +1356,20 @@ index 0000000..a5c425c
 +} // namespace nb_detail
 +} // namespace ink2
 diff --git a/engine/src/inkling2/ink_q8f_pack.h b/engine/src/inkling2/ink_q8f_pack.h
-index b2716d9..2e32bb5 100644
+index b2716d9..4ec06f8 100644
 --- a/engine/src/inkling2/ink_q8f_pack.h
 +++ b/engine/src/inkling2/ink_q8f_pack.h
-@@ -8,9 +8,12 @@
+@@ -8,9 +8,18 @@
  //   scales [rows/16][cols/32][16] fp16: the block scale of each row of the tile.
  #pragma once
  
 +#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <functional>
++#include <mutex>
  #include <cstddef>
  #include <cstdint>
  #include <cstring>
@@ -1344,13 +1378,73 @@ index b2716d9..2e32bb5 100644
  
  namespace ink2 {
  
-@@ -41,4 +44,45 @@ inline void ink_q8f_pack(const uint8_t* src, size_t rows, size_t cols, uint8_t*
+@@ -41,4 +50,111 @@ inline void ink_q8f_pack(const uint8_t* src, size_t rows, size_t cols, uint8_t*
      }
  }
  
 +// Parallel pack over 16-row tiles (wakeup #49: sec1 assembly was
 +// single-threaded; tiles write disjoint ranges, output identical).
-+inline void ink_q8f_pack_par(const uint8_t* src, size_t rows, size_t cols, uint8_t* out, unsigned nt) {
++// Persistent row-range pool (wakeup #76): sec1 build dispatches per tensor
++// (~600x); spawning up to 15 threads per call cost ~0.2s of churn. Workers
++// pull chunks from an atomic cursor; the caller thread participates.
++struct RowPool {
++    std::vector<std::thread> ws;
++    std::mutex m;
++    std::condition_variable cv_go, cv_done;
++    const std::function<void(int64_t, int64_t)>* fn = nullptr;
++    int64_t rows = 0, chunk = 1;
++    std::atomic<int64_t> next{0};
++    int pending = 0;
++    uint64_t gen = 0;
++    bool stop = false;
++    explicit RowPool(unsigned nworkers) {
++        for (unsigned i = 0; i < nworkers; ++i) ws.emplace_back([this] { worker(); });
++    }
++    ~RowPool() {
++        { std::lock_guard<std::mutex> lk(m); stop = true; ++gen; }
++        cv_go.notify_all();
++        for (auto& t : ws) t.join();
++    }
++    void grab() {
++        for (;;) {
++            int64_t r0 = next.fetch_add(chunk, std::memory_order_relaxed);
++            if (r0 >= rows) return;
++            (*fn)(r0, std::min(rows, r0 + chunk));
++        }
++    }
++    void worker() {
++        uint64_t seen = 0;
++        for (;;) {
++            {
++                std::unique_lock<std::mutex> lk(m);
++                cv_go.wait(lk, [&] { return stop || gen != seen; });
++                if (stop) return;
++                seen = gen;
++            }
++            grab();
++            std::lock_guard<std::mutex> lk(m);
++            if (--pending == 0) cv_done.notify_one();
++        }
++    }
++    // fn(r0, r1) over [0, rows); caller thread participates.
++    void run(int64_t nrows, int64_t nchunks_hint, const std::function<void(int64_t, int64_t)>& f) {
++        {
++            std::lock_guard<std::mutex> lk(m);
++            fn = &f; rows = nrows;
++            chunk = std::max<int64_t>(1, (nrows + nchunks_hint - 1) / std::max<int64_t>(1, nchunks_hint));
++            next.store(0, std::memory_order_relaxed);
++            pending = (int)ws.size();
++            ++gen;
++        }
++        cv_go.notify_all();
++        grab();
++        std::unique_lock<std::mutex> lk(m);
++        cv_done.wait(lk, [&] { return pending == 0; });
++        fn = nullptr;
++    }
++};
++
++inline void ink_q8f_pack_par(const uint8_t* src, size_t rows, size_t cols, uint8_t* out, unsigned nt, RowPool* pool = nullptr) {
 +    const size_t nrt = rows / 16;
 +    if (nt <= 1 || nrt < 2 || rows * cols < (1ull << 20)) { ink_q8f_pack(src, rows, cols, out); return; }
 +    const size_t nblk = cols / 32;
@@ -1377,17 +1471,23 @@ index b2716d9..2e32bb5 100644
 +            }
 +        }
 +    };
++    if (pool && !std::getenv("STRATA_VK_NO_RANGE_POOL")) {
++        std::function<void(int64_t, int64_t)> f = [&](int64_t r0, int64_t r1) { run((size_t)r0, (size_t)r1); };
++        pool->run((int64_t)nrt, (int64_t)nt * 4, f);
++        return;
++    }
 +    if (nt > nrt) nt = (unsigned)nrt;
 +    const size_t chunk = (nrt + nt - 1) / nt;
-+    std::vector<std::thread> pool;
++    std::vector<std::thread> spawns;
 +    for (unsigned t = 1; t < nt; ++t) {
 +        const size_t r0 = (size_t)t * chunk, r1 = std::min(nrt, r0 + chunk);
 +        if (r0 >= r1) break;
-+        pool.emplace_back([&run, r0, r1] { run(r0, r1); });
++        spawns.emplace_back([&run, r0, r1] { run(r0, r1); });
 +    }
 +    run(0, std::min(nrt, chunk));
-+    for (auto& th : pool) th.join();
++    for (auto& th : spawns) th.join();
 +}
++
 +
  }  // namespace ink2
 diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
