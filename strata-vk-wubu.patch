@@ -8814,10 +8814,10 @@ index 0000000..0d09528
 Binary files /dev/null and b/engine/vulkan/shaders/q4/argmax_rows.spv differ
 diff --git a/engine/vulkan/shaders/q4/bf16_gemm.comp b/engine/vulkan/shaders/q4/bf16_gemm.comp
 new file mode 100644
-index 0000000..ec15244
+index 0000000..bdb8ddb
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/bf16_gemm.comp
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,99 @@
 +#version 450
 +// bf16_gemm.comp - prefill GEMM for BF16 weights: Y = X[M][K] @ W^T (bf16).
 +// X int8-quantized by q8_act. B tile: per-(col,32chunk) max-abs scale dg[n],
@@ -8834,7 +8834,7 @@ index 0000000..ec15244
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
-+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
++shared int8_t bscr[1024];  // per-WG dequant tile in shared (leg72)
 +layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; float oscale; uint ys; } pc;
 +
 +shared float dg[32];
@@ -8886,14 +8886,13 @@ index 0000000..ec15244
 +                const float f = uintBitsToFloat(hw << 16u) * sgi[n];
 +                sv = int32_t(f + (f >= 0.0 ? 0.5 : -0.5));
 +            }
-+            bscr[wgid * 1024u + j * 32u + n] = int8_t(sv);
++            bscr[j * 32u + n] = int8_t(sv);
 +        }
-+        memoryBarrierBuffer();
 +        barrier();
 +        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +        coopMatLoad(fa, a, (m0 + sg_m * 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+        coopMatLoad(fb, bscr, wgid * 1024u + sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(fb, bscr, sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
 +        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -8920,7 +8919,7 @@ index 0000000..ec15244
 +}
 diff --git a/engine/vulkan/shaders/q4/bf16_gemm.spv b/engine/vulkan/shaders/q4/bf16_gemm.spv
 new file mode 100644
-index 0000000..98d216a
+index 0000000..0b8778b
 Binary files /dev/null and b/engine/vulkan/shaders/q4/bf16_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/bf16_mv.comp b/engine/vulkan/shaders/q4/bf16_mv.comp
 new file mode 100644
@@ -9658,10 +9657,10 @@ index 0000000..59bdce4
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.comp b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 new file mode 100644
-index 0000000..cb94947
+index 0000000..fc3cbb8
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2s_gemm.comp
-@@ -0,0 +1,641 @@
+@@ -0,0 +1,640 @@
 +// iq2s_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -9676,8 +9675,8 @@ index 0000000..cb94947
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) buffer Y { float y[]; };
-+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
-+layout(set = 0, binding = 5) readonly buffer GTAB { uvec4 gtab[]; };
++shared int8_t bscr[8192];  // per-WG dequant tile in shared (leg72)
++layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 +layout(push_constant) uniform PC { uint N; uint K; } pc;
 +
 +const uint IQ2S_GRID_LO[1024] = uint[1024](
@@ -10260,27 +10259,26 @@ index 0000000..cb94947
 +                    const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
 +                    const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
-+                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
++                    bscr[ + h * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[ + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
 +                }
 +            } else {
 +                dg[h][n] = 0.0;
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (h * 16u + jj) * 128u + n] = int8_t(0);
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
 +                dg[1u - h][n] = 0.0;
 +            }
 +        }
-+        memoryBarrierBuffer();
 +        barrier();
 +        {
 +            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
 +            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
-+            coopMatLoad(fb, bscr, wgid * 8192u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-+            coopMatLoad(fb, bscr, wgid * 8192u + 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u + 2048u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +            barrier();
@@ -10305,7 +10303,7 @@ index 0000000..cb94947
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.spv b/engine/vulkan/shaders/q4/iq2s_gemm.spv
 new file mode 100644
-index 0000000..d977c6b
+index 0000000..17c5baf
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
@@ -10934,10 +10932,10 @@ index 0000000..4f6272e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.comp b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
 new file mode 100644
-index 0000000..99f2f38
+index 0000000..b163373
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,408 @@
 +// iq2xs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -10952,8 +10950,8 @@ index 0000000..99f2f38
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) buffer Y { float y[]; };
-+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
-+layout(set = 0, binding = 5) readonly buffer GTAB { uvec4 gtab[]; };
++shared int8_t bscr[8192];  // per-WG dequant tile in shared (leg72)
++layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 +layout(push_constant) uniform PC { uint N; uint K; } pc;
 +
 +const uint IQ2XS_GRID_LO[512] = uint[512](
@@ -11292,23 +11290,22 @@ index 0000000..99f2f38
 +                    const uint gw = l < 4u ? gridLO[q & 511u] : gridHI[q & 511u];
 +                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
-+                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
++                    bscr[ + h * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[ + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
 +                }
 +            } else {
 +                dg[h][n] = 0.0;
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (h * 16u + jj) * 128u + n] = int8_t(0);
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
 +                dg[1u - h][n] = 0.0;
 +            }
 +        }
-+        memoryBarrierBuffer();
 +        barrier();
 +        {
 +            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+            coopMatLoad(fb, bscr, wgid * 8192u + 0u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, 0u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -11325,7 +11322,7 @@ index 0000000..99f2f38
 +            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+            coopMatLoad(fb, bscr, wgid * 8192u + 1u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, 1u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -11349,7 +11346,7 @@ index 0000000..99f2f38
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.spv b/engine/vulkan/shaders/q4/iq2xs_gemm.spv
 new file mode 100644
-index 0000000..0e9ff09
+index 0000000..92e09c1
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.comp b/engine/vulkan/shaders/q4/iq2xs_mv.comp
 new file mode 100644
@@ -11733,10 +11730,10 @@ index 0000000..c989a5c
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.comp b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 new file mode 100644
-index 0000000..f01e9a6
+index 0000000..3ef667c
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,256 @@
 +// iq2xxs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -11751,8 +11748,8 @@ index 0000000..f01e9a6
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) buffer Y { float y[]; };
-+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
-+layout(set = 0, binding = 5) readonly buffer GTAB { uvec4 gtab[]; };
++shared int8_t bscr[4096];  // per-WG dequant tile in shared (leg72)
++layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 +layout(push_constant) uniform PC { uint N; uint K; } pc;
 +
 +const uint IQ2XXS_GRID_LO[256] = uint[256](
@@ -11961,21 +11958,20 @@ index 0000000..f01e9a6
 +                    const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
 +                    const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[ + j * 128u + n] = int8_t(v);
 +                }
 +            } else {
 +                dg[n] = 0.0;
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
 +                
 +            }
 +        }
-+        memoryBarrierBuffer();
 +        barrier();
 +        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +        coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+        coopMatLoad(fb, bscr, wgid * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(fb, bscr, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +        barrier();
@@ -11996,7 +11992,7 @@ index 0000000..f01e9a6
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.spv b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv
 new file mode 100644
-index 0000000..ba9232a
+index 0000000..1f8908d
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.comp b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
 new file mode 100644
@@ -12253,10 +12249,10 @@ index 0000000..7728c70
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.comp b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
 new file mode 100644
-index 0000000..5eaff40
+index 0000000..02f66da
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,192 @@
 +// iq3xxs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -12271,8 +12267,8 @@ index 0000000..5eaff40
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) buffer Y { float y[]; };
-+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
-+layout(set = 0, binding = 5) readonly buffer GTAB { uvec4 gtab[]; };
++shared int8_t bscr[4096];  // per-WG dequant tile in shared (leg72)
++layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 +layout(push_constant) uniform PC { uint N; uint K; } pc;
 +
 +const uint IQ3XXS_GRID[256] = uint[256](
@@ -12417,21 +12413,20 @@ index 0000000..5eaff40
 +                    const uint w = (l < 4u) ? grid3[i1] : grid3[i2];
 +                    const uint byte = (w >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[ + j * 128u + n] = int8_t(v);
 +                }
 +            } else {
 +                dg[n] = 0.0;
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
 +                
 +            }
 +        }
-+        memoryBarrierBuffer();
 +        barrier();
 +        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +        coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+        coopMatLoad(fb, bscr, wgid * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(fb, bscr, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +        barrier();
@@ -12452,7 +12447,7 @@ index 0000000..5eaff40
 +}
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.spv b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv
 new file mode 100644
-index 0000000..ab904a9
+index 0000000..e06d1e2
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.comp b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
 new file mode 100644
@@ -12926,10 +12921,10 @@ index 0000000..97863aa
 Binary files /dev/null and b/engine/vulkan/shaders/q4/ple_gate.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_gemm.comp b/engine/vulkan/shaders/q4/q4k_gemm.comp
 new file mode 100644
-index 0000000..840f108
+index 0000000..3488854
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q4k_gemm.comp
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,136 @@
 +#version 450
 +// q4k_gemm.comp - prefill GEMM: Y = X[M][K] @ Q4_K W^T, W rows = N outputs.
 +// X is pre-quantized int8 (q8_act) with per-(row,32-group) scales SX[M][K/32].
@@ -12947,8 +12942,8 @@ index 0000000..840f108
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
-+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };  // per-WG dequant tile [wgid][32][32]
-+layout(set = 0, binding = 5) readonly buffer SUMA { int suma[]; };
++shared int8_t bscr[1024];  // per-WG dequant tile [32k][32n] in shared (leg72: was global buffer)
++layout(set = 0, binding = 4) readonly buffer SUMA { int suma[]; };
 +layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
 +
 +shared float dg[32];            // per-col d*scale for current chunk
@@ -13028,28 +13023,18 @@ index 0000000..840f108
 +            int8_t v = int8_t(0);
 +            if (gn < pc.N) {
 +                const uint bb = gn * nb * 144u + blk * 144u;
-+                const uvec4 hv = w4[bb >> 4u];
-+                const uint s0 = (hv.y >> 0u) & 0xFFu, s1 = (hv.y >> 8u) & 0xFFu,
-+                           s2 = (hv.y >> 16u) & 0xFFu, s3 = (hv.y >> 24u) & 0xFFu;
-+                const uint s4 = (hv.z >> 0u) & 0xFFu, s5 = (hv.z >> 8u) & 0xFFu,
-+                           s6 = (hv.z >> 16u) & 0xFFu, s7 = (hv.z >> 24u) & 0xFFu;
-+                const uint s8 = (hv.w >> 0u) & 0xFFu, s9 = (hv.w >> 8u) & 0xFFu,
-+                           s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
-+                uint dq, mq;
-+                scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
 +                const uint qbyte = rdbyte(bb + 16u + pr * 32u + j);
 +                const uint qv = (hf == 1u) ? ((qbyte >> 4u) & 0xFu) : (qbyte & 0xFu);
 +                v = int8_t(qv);
 +            }
-+            bscr[wgid * 1024u + j * 32u + n] = v;
++            bscr[j * 32u + n] = v;
 +        }
-+        memoryBarrierBuffer();
 +        barrier();
 +        // 3) MMA
 +        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +        coopMatLoad(fa, a, (m0 + sg_m * 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+        coopMatLoad(fb, bscr, wgid * 1024u + sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(fb, bscr, sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
 +        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -13079,7 +13064,7 @@ index 0000000..840f108
 \ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q4k_gemm.spv b/engine/vulkan/shaders/q4/q4k_gemm.spv
 new file mode 100644
-index 0000000..9611fca
+index 0000000..c7b8e1f
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.comp b/engine/vulkan/shaders/q4/q4k_mv.comp
 new file mode 100644
@@ -13185,10 +13170,10 @@ index 0000000..3dd1325
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5_gemm.comp b/engine/vulkan/shaders/q4/q5_gemm.comp
 new file mode 100644
-index 0000000..d3dcdbf
+index 0000000..1aa20fb
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q5_gemm.comp
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,134 @@
 +#version 450
 +// q5_gemm.comp - prefill GEMM: Y = X[M][K] @ Q5_K W^T, W rows = N outputs (head unembed).
 +// X is pre-quantized int8 (q8_act) with per-(row,32-group) scales SX[M][K/32].
@@ -13206,8 +13191,8 @@ index 0000000..d3dcdbf
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
-+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };  // per-WG dequant tile [wgid][32][32]
-+layout(set = 0, binding = 5) readonly buffer SUMA { int suma[]; };
++shared int8_t bscr[1024];  // per-WG dequant tile in shared (leg72)
++layout(set = 0, binding = 4) readonly buffer SUMA { int suma[]; };
 +layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
 +
 +shared float dg[32];            // per-col d*scale for current chunk
@@ -13287,30 +13272,20 @@ index 0000000..d3dcdbf
 +            int8_t v = int8_t(0);
 +            if (gn < pc.N) {
 +                const uint bb = gn * nb * 176u + blk * 176u;
-+                const uvec4 hv = w4[bb >> 4u];
-+                const uint s0 = (hv.y >> 0u) & 0xFFu, s1 = (hv.y >> 8u) & 0xFFu,
-+                           s2 = (hv.y >> 16u) & 0xFFu, s3 = (hv.y >> 24u) & 0xFFu;
-+                const uint s4 = (hv.z >> 0u) & 0xFFu, s5 = (hv.z >> 8u) & 0xFFu,
-+                           s6 = (hv.z >> 16u) & 0xFFu, s7 = (hv.z >> 24u) & 0xFFu;
-+                const uint s8 = (hv.w >> 0u) & 0xFFu, s9 = (hv.w >> 8u) & 0xFFu,
-+                           s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
-+                uint dq, mq;
-+                scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
 +                const uint qbyte = rdbyte(bb + 48u + pr * 32u + j);
 +                const uint hb = rdbyte(bb + 16u + j);
 +                const uint nib = (hf == 1u) ? ((qbyte >> 4u) & 0xFu) : (qbyte & 0xFu);
 +                const uint qv = nib | (((hb >> (pr * 2u + hf)) & 1u) << 4u);
 +                v = int8_t(qv);
 +            }
-+            bscr[wgid * 1024u + j * 32u + n] = v;
++            bscr[j * 32u + n] = v;
 +        }
-+        memoryBarrierBuffer();
 +        barrier();
 +        // 3) MMA
 +        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +        coopMatLoad(fa, a, (m0 + sg_m * 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+        coopMatLoad(fb, bscr, wgid * 1024u + sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(fb, bscr, sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
 +        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -13336,7 +13311,7 @@ index 0000000..d3dcdbf
 \ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q5_gemm.spv b/engine/vulkan/shaders/q4/q5_gemm.spv
 new file mode 100644
-index 0000000..3f19745
+index 0000000..9116e49
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q5_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5k_logits.comp b/engine/vulkan/shaders/q4/q5k_logits.comp
 new file mode 100644
@@ -13459,10 +13434,10 @@ index 0000000..5c51bd7
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q5k_logits.spv differ
 diff --git a/engine/vulkan/shaders/q4/q6_gemm.comp b/engine/vulkan/shaders/q4/q6_gemm.comp
 new file mode 100644
-index 0000000..ce5383d
+index 0000000..c031d15
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q6_gemm.comp
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,111 @@
 +#version 450
 +// q6_gemm.comp - prefill GEMM for Q6_K weights: Y = X[M][K] @ dequant(W)^T.
 +// X int8-quantized by q8_act. Q6_K block = 210B/256elems: ql[128]@0, qh[64]@128,
@@ -13478,7 +13453,7 @@ index 0000000..ce5383d
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
-+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
++shared int8_t bscr[2048];  // per-WG dequant tile in shared (leg72)
 +layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
 +
 +shared float dg[2][32];
@@ -13541,10 +13516,9 @@ index 0000000..ce5383d
 +                const uint hb = (rdbyte(bb + 128u + ch128 * 32u + l) >> (quad * 2u)) & 3u;
 +                sv = int32_t(nib | (hb << 4u)) - 32;
 +            }
-+            bscr[wgid * 2048u + j * 32u + n] = int8_t(j < 16u ? sv : 0);
-+            bscr[wgid * 2048u + 1024u + j * 32u + n] = int8_t(j >= 16u ? sv : 0);
++            bscr[j * 32u + n] = int8_t(j < 16u ? sv : 0);
++            bscr[1024u + j * 32u + n] = int8_t(j >= 16u ? sv : 0);
 +        }
-+        memoryBarrierBuffer();
 +        barrier();
 +        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +        coopMatLoad(fa, a, (m0 + sg_m * 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
@@ -13553,7 +13527,7 @@ index 0000000..ce5383d
 +        const float sx1 = sx[(m0 + er1) * ng + chunk];
 +        for (uint hf = 0u; hf < 2u; ++hf) {
 +            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
-+            coopMatLoad(fb, bscr, wgid * 2048u + hf * 1024u + sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, hf * 1024u + sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
 +            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -13578,7 +13552,7 @@ index 0000000..ce5383d
 \ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q6_gemm.spv b/engine/vulkan/shaders/q4/q6_gemm.spv
 new file mode 100644
-index 0000000..a010da3
+index 0000000..8b6d36e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q6_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q6k_mv.comp b/engine/vulkan/shaders/q4/q6k_mv.comp
 new file mode 100644
@@ -13796,10 +13770,10 @@ index 0000000..b35156a
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_act.spv differ
 diff --git a/engine/vulkan/shaders/q4/q8_gemm.comp b/engine/vulkan/shaders/q4/q8_gemm.comp
 new file mode 100644
-index 0000000..8973dd6
+index 0000000..fa3731b
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q8_gemm.comp
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,87 @@
 +#version 450
 +// q8_gemm.comp - prefill GEMM for Q8_0 weights: Y = X[M][K] @ dequant(W)^T.
 +// X int8-quantized by q8_act (scales SX[M][K/32]). Q8_0 block = 34B/32elems:
@@ -13816,7 +13790,7 @@ index 0000000..8973dd6
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
-+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
++shared int8_t bscr[1024];  // per-WG dequant tile in shared (leg72)
 +layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; float oscale; uint ys; } pc;
 +
 +shared float dg[32];
@@ -13860,14 +13834,13 @@ index 0000000..8973dd6
 +                const int32_t bv = int32_t(rdbyte(bb + 2u + j));
 +                sv = bv - ((bv & 128) << 1);
 +            }
-+            bscr[wgid * 1024u + j * 32u + n] = int8_t(sv);
++            bscr[j * 32u + n] = int8_t(sv);
 +        }
-+        memoryBarrierBuffer();
 +        barrier();
 +        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +        coopMatLoad(fa, a, (m0 + sg_m * 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+        coopMatLoad(fb, bscr, wgid * 1024u + sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(fb, bscr, sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
 +        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -13891,7 +13864,7 @@ index 0000000..8973dd6
 \ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q8_gemm.spv b/engine/vulkan/shaders/q4/q8_gemm.spv
 new file mode 100644
-index 0000000..ac74e69
+index 0000000..257135b
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/qsa_attn.comp b/engine/vulkan/shaders/q4/qsa_attn.comp
 new file mode 100644
@@ -14568,10 +14541,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..01baa89
+index 0000000..0b38008
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,1118 @@
+@@ -0,0 +1,1101 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -15183,12 +15156,6 @@ index 0000000..01baa89
 +    }
 +    const uint32_t Mp = (M + 63) / 64 * 64;
 +    const uint32_t gx = (N + 31) / 32, gy = (Mp + 63) / 64;
-+    const size_t need_bscr = (size_t)gx * gy * 2048;
-+    if (need_bscr > pf_bscr_cap) {
-+        flushsync();  // recorded dispatches may reference the old BSCR
-+        pf_BSCR = ctx.alloc(need_bscr);
-+        pf_bscr_cap = need_bscr;
-+    }
 +    {   // q8_act: X[M][K] f32 -> A int8 + SX scales + SUM sums (per 32-group)
 +        vk::Dispatch d; d.p = &pipe["q8_act"];
 +        d.args = {vk::Arg::B(X, xoff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(K), vk::Arg::V(xstride)};
@@ -15198,22 +15165,19 @@ index 0000000..01baa89
 +    if (type == 12) {
 +        d.p = &pipe["q4k_gemm"];
 +        d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
-+                  vk::Arg::B(pf_BSCR), vk::Arg::B(pf_SUM),
++                  vk::Arg::B(pf_SUM),
 +                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(ystride)};
 +    } else if (type == 8) {
 +        d.p = &pipe["q8_gemm"];
 +        d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
-+                  vk::Arg::B(pf_BSCR),
 +                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(scale), vk::Arg::V(ystride)};
 +    } else if (type == 30) {
 +        d.p = &pipe["bf16_gemm"];
 +        d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
-+                  vk::Arg::B(pf_BSCR),
 +                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(scale), vk::Arg::V(ystride)};
 +    } else {
 +        d.p = &pipe["q6_gemm"];
 +        d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
-+                  vk::Arg::B(pf_BSCR),
 +                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(ystride)};
 +    }
 +    d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256; run1(d);
@@ -15294,8 +15258,6 @@ index 0000000..01baa89
 +        for (int i = 0; i < 2; ++i) {  // double-buffered expert staging (leg51): max tensor sizes
 +            pf_expg[i] = ctx.alloc(192 << 20); pf_expu[i] = ctx.alloc(192 << 20); pf_expd[i] = ctx.alloc(128 << 20);
 +        }
-+        pf_BSCR = ctx.alloc((size_t)384 * ((Mp + 63) / 64) * 2048);  // max gx (12288-wide qkvz) pre-sized
-+        pf_bscr_cap = pf_BSCR.bytes;
 +        pf_M = M;
 +    }
 +    pf_argmax.clear();
@@ -15573,15 +15535,11 @@ index 0000000..01baa89
 +            };
 +            const char* gu_kern = tg_all->type == 16 ? "iq2xxs_gemm" : tg_all->type == 17 ? "iq2xs_gemm" : "iq2s_gemm";
 +            const char* dn_kern = td_all->type == 17 ? "iq2xs_gemm" : td_all->type == 22 ? "iq2s_gemm" : "iq3xxs_gemm";
-+            const uint32_t gu_bscr = (tg_all->type == 17 || tg_all->type == 22) ? 8192u : 4096u;
-+            const uint32_t dn_bscr = (td_all->type == 17 || td_all->type == 22) ? 8192u : 4096u;
 +            auto gemm_all = [&](const char* kern, vk::Buffer& Ws, vk::Buffer& Yb,
-+                                uint32_t N, uint32_t K, uint32_t bscr_per) {
++                                uint32_t N, uint32_t K) {
 +                const uint32_t gx = (N + 127) / 128;
-+                const size_t need = (size_t)nent_b * gx * bscr_per;
-+                if (need > pf_bscr_cap) { flushsync(); pf_BSCR = ctx.alloc(need); pf_bscr_cap = pf_BSCR.bytes; }
 +                vk::Dispatch d; d.p = &pipe[kern];
-+                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_Ae), vk::Arg::B(pf_SXe), vk::Arg::B(Yb), vk::Arg::B(pf_BSCR), vk::Arg::B(pf_gtab),
++                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_Ae), vk::Arg::B(pf_SXe), vk::Arg::B(Yb), vk::Arg::B(pf_gtab),
 +                          vk::Arg::V(N), vk::Arg::V(K)};
 +                d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent_b; d.tg[0] = 256; run1(d);
 +            };
@@ -15590,8 +15548,8 @@ index 0000000..01baa89
 +            gemv_x(pf_expu[il % 2], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
 +            } else {
 +                q8act_x(pf_gx, NE, NE);
-+                gemm_all(gu_kern, pf_expg[il % 2], pf_egu, FF, NE, gu_bscr);
-+                gemm_all(gu_kern, pf_expu[il % 2], pf_euu, FF, NE, gu_bscr);
++                gemm_all(gu_kern, pf_expg[il % 2], pf_egu, FF, NE);
++                gemm_all(gu_kern, pf_expu[il % 2], pf_euu, FF, NE);
 +            }
 +            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
 +                d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NPpad)};
@@ -15600,7 +15558,7 @@ index 0000000..01baa89
 +            gemv_x(pf_expd[il % 2], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
 +            } else {
 +                q8act_x(pf_egu, FF, FF);
-+                gemm_all(dn_kern, pf_expd[il % 2], pf_edn2, NE, FF, dn_bscr);
++                gemm_all(dn_kern, pf_expd[il % 2], pf_edn2, NE, FF);
 +            }
 +            {   vk::Dispatch d; d.p = &pipe["scatter_rows"];
 +                d.args = {vk::Arg::B(pf_edn2), vk::Arg::B(pf_osc), vk::Arg::B(pf_ednall), vk::Arg::V(NE)};
@@ -15664,14 +15622,12 @@ index 0000000..01baa89
 +    } else {  // GEMM head (leg54): q8_act + q5_gemm + argmax_rows, 3 dispatches
 +        const uint32_t Mp = (M + 63) / 64 * 64;
 +        const uint32_t gx = (ROWS + 31) / 32, gy = (Mp + 63) / 64;
-+        const size_t need_bscr = (size_t)gx * gy * 1024;
-+        if (need_bscr > pf_bscr_cap) { flushsync(); pf_BSCR = ctx.alloc(need_bscr); pf_bscr_cap = need_bscr; }
 +        {   vk::Dispatch d; d.p = &pipe["q8_act"];
 +            d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(NE), vk::Arg::V(NE)};
 +            d.grid[0] = M; d.tg[0] = 64; run1(d); }
 +        {   vk::Dispatch d; d.p = &pipe["q5_gemm"];
 +            d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_headlog),
-+                      vk::Arg::B(pf_BSCR), vk::Arg::B(pf_SUM),
++                      vk::Arg::B(pf_SUM),
 +                      vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(ROWS), vk::Arg::V(NE), vk::Arg::V(gx), vk::Arg::V(ROWS)};
 +            d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256; run1(d); }
 +        {   vk::Dispatch d; d.p = &pipe["argmax_rows"];
@@ -15692,7 +15648,7 @@ index 0000000..01baa89
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..00f1ea9
+index 0000000..732be46
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
 @@ -0,0 +1,145 @@
@@ -15793,8 +15749,8 @@ index 0000000..00f1ea9
 +    vk::Buffer pf_Ae, pf_SXe;  // leg56 grouped-expert GEMM activations [NPpad][NE] int8 + scales
 +    vk::Buffer pf_gtab;  // leg56b GEMM group table {expert,start,rows16} slice entries
 +    vk::Buffer pf_cnt, pf_cur, pf_pst, pf_nmeta;  // leg59 GPU sort state
-+    vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR;
-+    uint32_t pf_M = 0; size_t pf_bscr_cap = 0;
++    vk::Buffer pf_A, pf_SX, pf_SUM;
++    uint32_t pf_M = 0;
 +    void run1(vk::Dispatch& d) { tape.push_back(d); }
 +    void flush() {
 +        if (tape.empty()) return;
@@ -17339,7 +17295,7 @@ index d329ea4..11648b1 100644
  
 diff --git a/engine/vulkan/tests/bf16_gemm_test.cpp b/engine/vulkan/tests/bf16_gemm_test.cpp
 new file mode 100644
-index 0000000..da2a7b3
+index 0000000..f445d4e
 --- /dev/null
 +++ b/engine/vulkan/tests/bf16_gemm_test.cpp
 @@ -0,0 +1,165 @@
@@ -17433,7 +17389,7 @@ index 0000000..da2a7b3
 +    vk::Dispatch dg;
 +    dg.p = &pg;
 +    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by));
 +    dg.args.push_back(vk::Arg::V(M)); dg.args.push_back(vk::Arg::V(Mp));
 +    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(1.0f)); dg.args.push_back(vk::Arg::V(N));
 +    dg.grid[0] = gx; dg.grid[1] = gy; dg.tg[0] = 256;
@@ -17496,7 +17452,7 @@ index 0000000..da2a7b3
 +    vk::Dispatch d2;
 +    d2.p = &pg;
 +    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2));
 +    d2.args.push_back(vk::Arg::V(M2)); d2.args.push_back(vk::Arg::V(Mp2));
 +    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K)); d2.args.push_back(vk::Arg::V(gx2)); d2.args.push_back(vk::Arg::V(1.0f)); d2.args.push_back(vk::Arg::V(N2));
 +    d2.grid[0] = gx2; d2.grid[1] = gy2; d2.tg[0] = 256;
@@ -18140,7 +18096,7 @@ index 0000000..6013ebe
 +}
 diff --git a/engine/vulkan/tests/iq2s_gemm_test.cpp b/engine/vulkan/tests/iq2s_gemm_test.cpp
 new file mode 100644
-index 0000000..b79210b
+index 0000000..c3e0474
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2s_gemm_test.cpp
 @@ -0,0 +1,444 @@
@@ -18511,7 +18467,7 @@ index 0000000..b79210b
 +    vk::Dispatch dg;
 +    dg.p = &pg;
 +    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr)); dg.args.push_back(vk::Arg::B(bgt));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bgt));
 +    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K));
 +    dg.grid[0] = gx; dg.grid[1] = 1; dg.grid[2] = gy; dg.tg[0] = 256;
 +    ctx.run({dg});
@@ -18577,7 +18533,7 @@ index 0000000..b79210b
 +    vk::Dispatch d2;
 +    d2.p = &pg;
 +    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2)); d2.args.push_back(vk::Arg::B(bgt2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bgt2));
 +    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K));
 +    d2.grid[0] = gx2; d2.grid[1] = 1; d2.grid[2] = gy2; d2.tg[0] = 256;
 +    std::vector<vk::Dispatch> tape(100, d2);
@@ -19021,7 +18977,7 @@ index 0000000..50c1945
 +}
 diff --git a/engine/vulkan/tests/iq2xs_gemm_test.cpp b/engine/vulkan/tests/iq2xs_gemm_test.cpp
 new file mode 100644
-index 0000000..1d2363a
+index 0000000..983de73
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xs_gemm_test.cpp
 @@ -0,0 +1,323 @@
@@ -19271,7 +19227,7 @@ index 0000000..1d2363a
 +    vk::Dispatch dg;
 +    dg.p = &pg;
 +    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr)); dg.args.push_back(vk::Arg::B(bgt));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bgt));
 +    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K));
 +    dg.grid[0] = gx; dg.grid[1] = 1; dg.grid[2] = gy; dg.tg[0] = 256;
 +    ctx.run({dg});
@@ -19337,7 +19293,7 @@ index 0000000..1d2363a
 +    vk::Dispatch d2;
 +    d2.p = &pg;
 +    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2)); d2.args.push_back(vk::Arg::B(bgt2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bgt2));
 +    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K));
 +    d2.grid[0] = gx2; d2.grid[1] = 1; d2.grid[2] = gy2; d2.tg[0] = 256;
 +    std::vector<vk::Dispatch> tape(100, d2);
@@ -19659,7 +19615,7 @@ index 0000000..cef22a6
 +}
 diff --git a/engine/vulkan/tests/iq2xxs_gemm_test.cpp b/engine/vulkan/tests/iq2xxs_gemm_test.cpp
 new file mode 100644
-index 0000000..4405b87
+index 0000000..1dde4d2
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xxs_gemm_test.cpp
 @@ -0,0 +1,256 @@
@@ -19842,7 +19798,7 @@ index 0000000..4405b87
 +    vk::Dispatch dg;
 +    dg.p = &pg;
 +    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr)); dg.args.push_back(vk::Arg::B(bgt));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bgt));
 +    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K));
 +    dg.grid[0] = gx; dg.grid[1] = 1; dg.grid[2] = gy; dg.tg[0] = 256;
 +    ctx.run({dg});
@@ -19908,7 +19864,7 @@ index 0000000..4405b87
 +    vk::Dispatch d2;
 +    d2.p = &pg;
 +    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2)); d2.args.push_back(vk::Arg::B(bgt2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bgt2));
 +    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K));
 +    d2.grid[0] = gx2; d2.grid[1] = 1; d2.grid[2] = gy2; d2.tg[0] = 256;
 +    std::vector<vk::Dispatch> tape(100, d2);
@@ -20163,7 +20119,7 @@ index 0000000..5abd2ed
 +}
 diff --git a/engine/vulkan/tests/iq3xxs_gemm_test.cpp b/engine/vulkan/tests/iq3xxs_gemm_test.cpp
 new file mode 100644
-index 0000000..d5c27d4
+index 0000000..8273a2a
 --- /dev/null
 +++ b/engine/vulkan/tests/iq3xxs_gemm_test.cpp
 @@ -0,0 +1,264 @@
@@ -20354,7 +20310,7 @@ index 0000000..d5c27d4
 +    vk::Dispatch dg;
 +    dg.p = &pg;
 +    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr)); dg.args.push_back(vk::Arg::B(bgt));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bgt));
 +    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K));
 +    dg.grid[0] = gx; dg.grid[1] = 1; dg.grid[2] = gy; dg.tg[0] = 256;
 +    ctx.run({dg});
@@ -20420,7 +20376,7 @@ index 0000000..d5c27d4
 +    vk::Dispatch d2;
 +    d2.p = &pg;
 +    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2)); d2.args.push_back(vk::Arg::B(bgt2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bgt2));
 +    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K));
 +    d2.grid[0] = gx2; d2.grid[1] = 1; d2.grid[2] = gy2; d2.tg[0] = 256;
 +    std::vector<vk::Dispatch> tape(100, d2);
@@ -21424,7 +21380,7 @@ index 0000000..200d403
 +}
 diff --git a/engine/vulkan/tests/q4k_gemm_test.cpp b/engine/vulkan/tests/q4k_gemm_test.cpp
 new file mode 100644
-index 0000000..a235bab
+index 0000000..44e823b
 --- /dev/null
 +++ b/engine/vulkan/tests/q4k_gemm_test.cpp
 @@ -0,0 +1,176 @@
@@ -21527,7 +21483,7 @@ index 0000000..a235bab
 +    vk::Dispatch dg;
 +    dg.p = &pg;
 +    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by));
 +    dg.args.push_back(vk::Arg::B(bsum));
 +    dg.args.push_back(vk::Arg::V(M)); dg.args.push_back(vk::Arg::V(Mp));
 +    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(N));
@@ -21591,7 +21547,7 @@ index 0000000..a235bab
 +    vk::Dispatch d2;
 +    d2.p = &pg;
 +    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2));
 +    d2.args.push_back(vk::Arg::B(bsum2));
 +    d2.args.push_back(vk::Arg::V(M2)); d2.args.push_back(vk::Arg::V(Mp2));
 +    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K)); d2.args.push_back(vk::Arg::V(gx2)); d2.args.push_back(vk::Arg::V(N2));
@@ -21772,7 +21728,7 @@ index 0000000..28bbc0d
 +}
 diff --git a/engine/vulkan/tests/q5_gemm_test.cpp b/engine/vulkan/tests/q5_gemm_test.cpp
 new file mode 100644
-index 0000000..58252e2
+index 0000000..d24bc9b
 --- /dev/null
 +++ b/engine/vulkan/tests/q5_gemm_test.cpp
 @@ -0,0 +1,179 @@
@@ -21878,7 +21834,7 @@ index 0000000..58252e2
 +    vk::Dispatch dg;
 +    dg.p = &pg;
 +    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by));
 +    dg.args.push_back(vk::Arg::B(bsum));
 +    dg.args.push_back(vk::Arg::V(M)); dg.args.push_back(vk::Arg::V(Mp));
 +    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(N));
@@ -21942,7 +21898,7 @@ index 0000000..58252e2
 +    vk::Dispatch d2;
 +    d2.p = &pg;
 +    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2));
 +    d2.args.push_back(vk::Arg::B(bsum2));
 +    d2.args.push_back(vk::Arg::V(M2)); d2.args.push_back(vk::Arg::V(Mp2));
 +    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K)); d2.args.push_back(vk::Arg::V(gx2)); d2.args.push_back(vk::Arg::V(N2));
@@ -22097,7 +22053,7 @@ index 0000000..bd275d7
 +}
 diff --git a/engine/vulkan/tests/q6_gemm_test.cpp b/engine/vulkan/tests/q6_gemm_test.cpp
 new file mode 100644
-index 0000000..9cb828c
+index 0000000..9089b04
 --- /dev/null
 +++ b/engine/vulkan/tests/q6_gemm_test.cpp
 @@ -0,0 +1,198 @@
@@ -22202,7 +22158,7 @@ index 0000000..9cb828c
 +    vk::Dispatch dg;
 +    dg.p = &pg;
 +    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by));
 +    dg.args.push_back(vk::Arg::V(M)); dg.args.push_back(vk::Arg::V(Mp));
 +    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(N));
 +    dg.grid[0] = gx; dg.grid[1] = gy; dg.tg[0] = 256;
@@ -22287,7 +22243,7 @@ index 0000000..9cb828c
 +    vk::Dispatch d2;
 +    d2.p = &pg;
 +    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2));
 +    d2.args.push_back(vk::Arg::V(M2)); d2.args.push_back(vk::Arg::V(Mp2));
 +    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K)); d2.args.push_back(vk::Arg::V(gx2)); d2.args.push_back(vk::Arg::V(N2));
 +    d2.grid[0] = gx2; d2.grid[1] = gy2; d2.tg[0] = 256;
@@ -22610,7 +22566,7 @@ index 0000000..716e5bd
 +}
 diff --git a/engine/vulkan/tests/q8_gemm_test.cpp b/engine/vulkan/tests/q8_gemm_test.cpp
 new file mode 100644
-index 0000000..eed2c07
+index 0000000..91b4da9
 --- /dev/null
 +++ b/engine/vulkan/tests/q8_gemm_test.cpp
 @@ -0,0 +1,162 @@
@@ -22701,7 +22657,7 @@ index 0000000..eed2c07
 +    vk::Dispatch dg;
 +    dg.p = &pg;
 +    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by));
 +    dg.args.push_back(vk::Arg::V(M)); dg.args.push_back(vk::Arg::V(Mp));
 +    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(1.0f)); dg.args.push_back(vk::Arg::V(N));
 +    dg.grid[0] = gx; dg.grid[1] = gy; dg.tg[0] = 256;
@@ -22764,7 +22720,7 @@ index 0000000..eed2c07
 +    vk::Dispatch d2;
 +    d2.p = &pg;
 +    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2));
 +    d2.args.push_back(vk::Arg::V(M2)); d2.args.push_back(vk::Arg::V(Mp2));
 +    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K)); d2.args.push_back(vk::Arg::V(gx2)); d2.args.push_back(vk::Arg::V(1.0f)); d2.args.push_back(vk::Arg::V(N2));
 +    d2.grid[0] = gx2; d2.grid[1] = gy2; d2.tg[0] = 256;
