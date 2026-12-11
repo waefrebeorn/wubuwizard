@@ -4074,3 +4074,7 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Expert-region prefault probed two ways: joined par_touch (loop 0.36->0.24s but total worse, join serializes) and frontier-gated single thread (wash: one thread cannot outrun 16 writers). Both reverted; par_touch zero-writes make unjoined overlap unsafe (#51 class).
 - Pool D2D completion poll moved from load-end to backend init after runner_.init: D2D (0.19s) now overlaps load tail + runner-init CPU; waited only 0.031s at poll. Nothing reads pool_buf_ before first forward (verified by code read + battery). Init-done total ~1.38s -> ~1.23s.
 - Load waterfall now: sec1 ingest 0.13, expert loop 0.36, wraps 0.55, tables+D2D-overlap, runner init 0.14-0.18. Loaded print 1.05s (excludes D2D tail by design now).
+
+## 2026-12-10 WAKEUP #71: double-buffered staged upload (sec1 wrap 0.41s -> 0.29s)
+- Staged loop did memcpy -> submit -> full fence wait per 64MB slice (serial sum). Now 2 staging slots alternate; fence waited only before slot reuse, final drain waits both. memcpy(i+1) overlaps copy(i).
+- Measured: wrap sec1 done 0.41->0.29s (tw0-rel), loaded 1.05->0.94s. Bit-exact: bench512 fp golden both modes, suffix battery identical. Escape STRATA_VK_NO_DBL_STAGE=1 (single-slot wait-per-slice).

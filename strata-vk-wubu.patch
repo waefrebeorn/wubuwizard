@@ -7760,7 +7760,7 @@ new file mode 100644
 index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..ed92f93 100644
+index 73e1762..bfcedd4 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
 @@ -16,6 +16,8 @@
@@ -8369,7 +8369,7 @@ index 73e1762..ed92f93 100644
      if (aligned && i.get_mem_host_ptr_props && !i.host_import_broken && !dl_first) {
          // VK_EXT_external_memory_host zero-copy import.
          const uint64_t span = (max_span && (size_t)max_span < bytes) ? (size_t)max_span : bytes;
-@@ -1462,7 +1807,9 @@ staged:
+@@ -1462,14 +1807,28 @@ staged:
              r.chunks = std::make_shared<std::vector<void*>>();
              r.stride = cap;
  
@@ -8380,7 +8380,26 @@ index 73e1762..ed92f93 100644
              Buffer staging{};
              VkCommandBuffer ucb = VK_NULL_HANDLE;
              VkFence ufence = VK_NULL_HANDLE;
-@@ -1523,7 +1870,12 @@ staged:
++            // Double-buffered staged upload (wakeup #71): two staging slots;
++            // a slot's fence is waited only before REUSE, so host memcpy for
++            // slice i+1 overlaps the device copy of slice i. Single-slot
++            // behavior (wait per slice) under STRATA_VK_NO_DBL_STAGE=1.
++            Buffer staging_b{};
++            VkCommandBuffer ucb_b = VK_NULL_HANDLE;
++            VkFence ufence_b = VK_NULL_HANDLE;
++            const bool dbl_stage = !std::getenv("STRATA_VK_NO_DBL_STAGE");
++            bool slot_pending[2] = {false, false};
+             auto cleanup_up = [&]() {
+                 if (ucb) vkFreeCommandBuffers(i.dev, i.pool, 1, &ucb);
+                 if (ufence) vkDestroyFence(i.dev, ufence, nullptr);
+                 if (staging.handle) free(staging);
++                if (ucb_b) vkFreeCommandBuffers(i.dev, i.pool, 1, &ucb_b);
++                if (ufence_b) vkDestroyFence(i.dev, ufence_b, nullptr);
++                if (staging_b.handle) free(staging_b);
+             };
+             bool ok = true;
+             bool retry_smaller = false;
+@@ -1523,7 +1882,12 @@ staged:
                      // stack is impossible (>2 GiB single GTT BO, RADV
                      // GFX1201) and aborted the load 2 runs in 8.
                      if (host_from_off == ~0ull) host_from_off = coff;
@@ -8394,7 +8413,7 @@ index 73e1762..ed92f93 100644
                      if (t == UINT32_MAX) {
                          // GTT full for this piece too: shrink the grid; the
                          // marker keeps the overflow on the host side.
-@@ -1607,7 +1959,7 @@ staged:
+@@ -1607,7 +1971,7 @@ staged:
                      vk_check(vkMapMemory(i.dev, b->mem, 0, clen, 0, &b->mapped),
                               "vkMapMemory");
                      std::memcpy(b->mapped, cp, clen);
@@ -8403,7 +8422,7 @@ index 73e1762..ed92f93 100644
                      impl_->bufs.push_back(b);
                      r.chunks->push_back(b);
                      continue;
-@@ -1705,7 +2057,14 @@ staged:
+@@ -1705,7 +2069,14 @@ staged:
                      }
                  }
                  if (!staging.handle) {
@@ -8419,7 +8438,90 @@ index 73e1762..ed92f93 100644
                      VkCommandBufferAllocateInfo cai{
                          VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
                      cai.commandPool = i.pool;
-@@ -1861,6 +2220,9 @@ void Context::free(Buffer& b) {
+@@ -1716,30 +2087,63 @@ staged:
+                     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                     vk_check(vkCreateFence(i.dev, &fci, nullptr, &ufence),
+                              "vkCreateFence");
++                    if (dbl_stage) {
++                        staging_b = std::getenv("STRATA_VK_NO_WRAP_RAM_STAGE")
++                                        ? alloc((size_t)std::min<VkDeviceSize>(stage, clen))
++                                        : alloc_staging((size_t)std::min<VkDeviceSize>(stage, clen));
++                        VkCommandBufferAllocateInfo cai2{
++                            VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++                        cai2.commandPool = i.pool;
++                        cai2.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++                        cai2.commandBufferCount = 1;
++                        vk_check(vkAllocateCommandBuffers(i.dev, &cai2, &ucb_b),
++                                 "vkAllocateCommandBuffers");
++                        vk_check(vkCreateFence(i.dev, &fci, nullptr, &ufence_b),
++                                 "vkCreateFence");
++                    }
+                 }
+                 BufferImpl* st = (BufferImpl*)staging.handle;
++                BufferImpl* st_b = staging_b.handle ? (BufferImpl*)staging_b.handle : st;
+                 std::fprintf(stderr, "strata-vk: dl-wrap chunk %llu type=%u staged, uploading\n",
+                              (unsigned long long)c, t);
+                 std::fflush(stderr);
+-                for (VkDeviceSize off = 0; off < clen; off += st->size) {
+-                    VkDeviceSize n =
+-                        std::min<VkDeviceSize>((VkDeviceSize)st->size, clen - off);
+-                    std::memcpy(st->mapped, cp + off, n);
+-                    VkCommandBufferBeginInfo bi2{
+-                        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+-                    bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-                    vk_check(vkBeginCommandBuffer(ucb, &bi2), "vkBeginCommandBuffer");
+-                    VkBufferCopy reg{0, off, n};
+-                    vkCmdCopyBuffer(ucb, st->buf, b->buf, 1, &reg);
+-                    vk_check(vkEndCommandBuffer(ucb), "vkEndCommandBuffer");
+-                    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+-                    si.commandBufferCount = 1;
+-                    si.pCommandBuffers = &ucb;
+-                    vk_check(vkQueueSubmit(i.queue, 1, &si, ufence), "vkQueueSubmit");
+-                    vk_check(vkWaitForFences(i.dev, 1, &ufence, VK_TRUE, UINT64_MAX),
+-                             "vkWaitForFences");
+-                    vk_check(vkResetFences(i.dev, 1, &ufence), "vkResetFences");
+-                    vk_check(vkResetCommandBuffer(ucb, 0), "vkResetCommandBuffer");
++                {
++                    unsigned slice_idx = 0;
++                    for (VkDeviceSize off = 0; off < clen; off += st->size, ++slice_idx) {
++                        const unsigned slot = dbl_stage ? (slice_idx & 1u) : 0u;
++                        BufferImpl* ss = slot ? st_b : st;
++                        VkCommandBuffer& scb = slot ? ucb_b : ucb;
++                        VkFence& sfen = slot ? ufence_b : ufence;
++                        if (slot_pending[slot]) {
++                            vk_check(vkWaitForFences(i.dev, 1, &sfen, VK_TRUE, UINT64_MAX),
++                                     "vkWaitForFences");
++                            vk_check(vkResetFences(i.dev, 1, &sfen), "vkResetFences");
++                            slot_pending[slot] = false;
++                        }
++                        VkDeviceSize n =
++                            std::min<VkDeviceSize>((VkDeviceSize)ss->size, clen - off);
++                        std::memcpy(ss->mapped, cp + off, n);
++                        VkCommandBufferBeginInfo bi2{
++                            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++                        bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++                        vk_check(vkBeginCommandBuffer(scb, &bi2), "vkBeginCommandBuffer");
++                        VkBufferCopy reg{0, off, n};
++                        vkCmdCopyBuffer(scb, ss->buf, b->buf, 1, &reg);
++                        vk_check(vkEndCommandBuffer(scb), "vkEndCommandBuffer");
++                        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++                        si.commandBufferCount = 1;
++                        si.pCommandBuffers = &scb;
++                        vk_check(vkQueueSubmit(i.queue, 1, &si, sfen), "vkQueueSubmit");
++                        slot_pending[slot] = true;
++                    }
++                    for (unsigned slot = 0; slot < 2; ++slot) {
++                        if (!slot_pending[slot]) continue;
++                        VkFence sfen = slot ? ufence_b : ufence;
++                        vk_check(vkWaitForFences(i.dev, 1, &sfen, VK_TRUE, UINT64_MAX),
++                                 "vkWaitForFences");
++                        vk_check(vkResetFences(i.dev, 1, &sfen), "vkResetFences");
++                        slot_pending[slot] = false;
++                    }
+                 }
+                 top->subs.push_back(b);
+                 impl_->bufs.push_back(b);
+@@ -1861,6 +2265,9 @@ void Context::free(Buffer& b) {
  
  void Context::transfer(const std::vector<Transfer>& ops) {
      Impl& i = *impl_;
@@ -8429,7 +8531,7 @@ index 73e1762..ed92f93 100644
      std::vector<const Transfer*> gpu;
      size_t staged = 0;
      for (const Transfer& t : ops) {
-@@ -1881,7 +2243,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1881,7 +2288,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      if (gpu.empty()) return;
  
      const bool own_stage = staged > xfer_stage_.bytes;
@@ -8448,7 +8550,7 @@ index 73e1762..ed92f93 100644
      // Chunked buffers (host mirror, split wrap) are one VkBuffer per piece; walk
      // [off, off+n) piece by piece with the same index rule as run_graph's resolve.
      auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
-@@ -1982,7 +2354,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1982,7 +2399,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      si.commandBufferCount = 1;
      si.pCommandBuffers = &cb;
      vk_check(vkQueueSubmit(i.queue, 1, &si, f), "transfer submit");
@@ -8458,7 +8560,7 @@ index 73e1762..ed92f93 100644
      vkDestroyFence(i.dev, f, nullptr);
      vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
      at = 0;
-@@ -1990,14 +2364,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1990,14 +2409,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
          if (t->kind == Transfer::Read) stage_rw(false, at, t->host_dst, t->n);
          if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
      }
@@ -8616,7 +8718,7 @@ index 73e1762..ed92f93 100644
  }
  
  int Context::compile(const std::vector<std::string>& files, const std::string& prelude,
-@@ -2285,7 +2800,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
+@@ -2285,7 +2845,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
              ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
      }
      ci.layout = p->layout;
@@ -8625,7 +8727,7 @@ index 73e1762..ed92f93 100644
               "vkCreateComputePipelines");
      Pipeline r; r.handle = p; r.name = fn;
      r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;
-@@ -2311,6 +2826,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
+@@ -2311,6 +2871,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
  }
  
  double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
@@ -8667,7 +8769,7 @@ index 73e1762..ed92f93 100644
      Recorded r = record_graph(ds, count);
      submit(r);
      return wait(r);
-@@ -2332,6 +2882,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2332,6 +2927,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
      vkBeginCommandBuffer(cb, &bi);
  
@@ -8682,7 +8784,7 @@ index 73e1762..ed92f93 100644
      // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
      // plus a COMPUTE_SHADER stamp after each; durations attribute to the
      // pipeline name after the fence.
-@@ -2365,6 +2923,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2365,6 +2968,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
              fatal("run_graph", "dispatch of unbound pipeline: " +
                                (d.p ? d.p->name : std::string("(null)")));
          require_fit(d);
@@ -8694,7 +8796,7 @@ index 73e1762..ed92f93 100644
          PipelineImpl* p = (PipelineImpl*)d.p->handle;
          if (d.barrier && k) {
              VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-@@ -2394,7 +2957,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2394,7 +3002,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          auto resolve = [](const Buffer* b, size_t off,
                            const BufferImpl*& impl, VkDeviceSize& local) {
              impl = (const BufferImpl*)b->handle;
@@ -8703,7 +8805,7 @@ index 73e1762..ed92f93 100644
              if (b->chunks && !b->chunks->empty()) {
                  size_t idx = b->stride ? off / b->stride : 0;
                  if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
-@@ -2473,13 +3036,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2473,13 +3081,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
                  key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
              }
              key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
@@ -8729,7 +8831,7 @@ index 73e1762..ed92f93 100644
              vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                      &dset, 0, nullptr);
          }
-@@ -2493,14 +3063,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2493,14 +3108,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          if (filltest) {
              for (const Arg& a : d.args)
                  if (a.buf) {
@@ -8757,7 +8859,7 @@ index 73e1762..ed92f93 100644
          else
              vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
          // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
-@@ -2538,10 +3117,57 @@ void Context::submit(Recorded& r) {
+@@ -2538,10 +3162,57 @@ void Context::submit(Recorded& r) {
      ++i.tapes_in_flight;
  }
  
@@ -8817,7 +8919,7 @@ index 73e1762..ed92f93 100644
      vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
      --i.tapes_in_flight;
      const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
-@@ -2552,9 +3178,13 @@ double Context::wait(Recorded& r) {
+@@ -2552,9 +3223,13 @@ double Context::wait(Recorded& r) {
                                ts.size() * sizeof(uint64_t), ts.data(),
                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
          const double period = i.props.limits.timestampPeriod;
@@ -8832,7 +8934,7 @@ index 73e1762..ed92f93 100644
          }
      }
      vkDestroyFence(i.dev, fence, nullptr);
-@@ -2563,6 +3193,31 @@ double Context::wait(Recorded& r) {
+@@ -2563,6 +3238,31 @@ double Context::wait(Recorded& r) {
      return gpu;
  }
  
