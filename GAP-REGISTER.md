@@ -4078,3 +4078,10 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 ## 2026-12-10 WAKEUP #71: double-buffered staged upload (sec1 wrap 0.41s -> 0.29s)
 - Staged loop did memcpy -> submit -> full fence wait per 64MB slice (serial sum). Now 2 staging slots alternate; fence waited only before slot reuse, final drain waits both. memcpy(i+1) overlaps copy(i).
 - Measured: wrap sec1 done 0.41->0.29s (tw0-rel), loaded 1.05->0.94s. Bit-exact: bench512 fp golden both modes, suffix battery identical. Escape STRATA_VK_NO_DBL_STAGE=1 (single-slot wait-per-slice).
+
+## 2026-12-10 WAKEUP #72: deferred zero-fills + scratch/host arenas (init 0.18s -> 0.14s)
+- alloc_device did submit+wait zero-fill per alloc (~63x in runner init). Fills now recorded into one CB, flushed at 512MB pending and before transfer/async/run_graph submits. Escape STRATA_VK_ALLOC_FILL_EACH=1.
+- Runner misc buffers (~75 alloc_device + ~64 host alloc) sub-allocated from growable arenas (scratch 448MiB/3 allocs, host 48MiB/2) via arena_view. Escapes INK_VK_NO_SCRATCH_ARENA=1 / INK_VK_NO_HOST_ARENA=1 / INK_VK_NO_DEV_ARENA=1. M5 untracked branches preserved.
+- REAL BUG FOUND+FIXED: transfer()'s piece lambda (x2) and Buffer::span_at ignored BufferImpl::base_off for pool_sub views -> transfers to/from arena views landed at wrong offsets (latent since #55; KV views unaffected, they bind via graph resolve). Fixed in all 3 sites.
+- OPEN (unrooted): doorbell spin buffers (b_ready_ etc) as host-arena views hang the GPU spin kernel forever (wait_keep poll; gdb-verified). CPU ptr offsets, descriptor bindings (buf/off/range), readbacks all verified correct via instrumentation; GPU still blind. Bisected to take #2 (b_ready_) via env threshold. Doorbell block excluded from host arena (host_arena_suppress) until rooted. Reopen: dump spin descriptor vs escape-run, check dset cache keying / tape replay writes.
+- Measured: runner init-total 0.17-0.18 -> 0.14s (misc setup 0.176 -> 0.138). Bit-exact: bench512 fp golden (default+escapes), suffix_edit+code IDENTICAL, serve GEN canonical DONE.
