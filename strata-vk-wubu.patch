@@ -9043,20 +9043,21 @@ index 0000000..8820844
 Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_prep_shift.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_step.comp b/engine/vulkan/shaders/q4/gdn_step.comp
 new file mode 100644
-index 0000000..2750ede
+index 0000000..4eff476
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/gdn_step.comp
-@@ -0,0 +1,82 @@
-+// gdn_step.comp - Gated DeltaNet delta-rule step (one token, decode).
-+// One workgroup (128 threads) per v-head; thread j owns state row j
-+// (S[j][i], i in [0,d_k)) for the whole step, so no cross-thread sync is
-+// needed: decay -> kv=S^T k -> delta=beta*(v-kv) -> S+=delta(x)k -> y=S^T q
-+// (scaled by qscale) -> out = y*sigmoid(z). k-head pairing is h % n_k_head
-+// (ggml convention; see wubu_gdn.c). beta=sigmoid(beta_raw[h]);
-+// g = A_log[h]*softplus(alpha_raw[h]+dt_bias[h]) with A_log already
-+// -exp(A_log) <= 0 from the GGUF tensor; decay=exp(g).
-+// Buffers: Q,K,V,Z,BETA,ALPHA,ALOG,DTB f32; STATE f32 in/out; Y,OUT f32.
-+// Push {n_v_head, n_k_head, d_k, d_v, qscale}.
+@@ -0,0 +1,159 @@
++// gdn_step.comp - Gated DeltaNet delta-rule, chunkwise scan form (leg60).
++// One workgroup (128 threads) per v-head; thread j owns dv-row j.
++// Per chunk of C=16 tokens (relative cumulative decay G_t<=0 within chunk):
++//   M[t][s] = beta_s * (k_s.k_t) * exp(G_t-G_s), s<t        (Gram solve)
++//   U_t     = beta_t*(v_t - exp(G_t)*S0.k_t) - sum_{s<t} M[t][s] U_s
++//   y_t     = exp(G_t)*S0.q_t + sum_{s<=t} (k_s.q_t) exp(G_t-G_s) U_s
++//   S      *= exp(G_C);  S += sum_s exp(G_C-G_s) U_s (x) k_s
++// Algebraically the sequential recurrence (wubu_gdn.c); state (SSBO) is
++// touched once per chunk instead of once per token. All decay factors are
++// exp of log-differences (<=1): no division by cumulative products.
++// Same bindings/pushes as the sequential kernel (decode = ntok 1).
 +#version 450
 +
 +layout(local_size_x = 128) in;
@@ -9075,6 +9076,19 @@ index 0000000..2750ede
 +
 +layout(push_constant) uniform PC { uint nvh; uint nkh; uint dk; uint dv; float qscale; uint ntok; uint qstride; uint bstride; } pc;
 +
++const uint C = 16u;
++const uint DK4MAX = 32u;  // dk <= 128
++
++shared vec4 Ksh[16][32];
++shared vec4 Qsh[16][32];
++shared float Ush[16][128];
++shared float Gkk[16][16];
++shared float Gqk[16][16];
++shared float sh_beta[16];
++shared float sh_G[16];
++shared float sh_g[16];
++shared float sh_sc[16];  // exp(G_last - G_s)
++
 +float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
 +float softplus(float v) {
 +    if (v > 20.0) return v;
@@ -9085,53 +9099,116 @@ index 0000000..2750ede
 +void main() {
 +    const uint h = gl_WorkGroupID.x;
 +    const uint j = gl_LocalInvocationIndex;
-+    if (j >= pc.dv) return;
 +    const uint kh = h % pc.nkh;
 +    const uint dk4 = pc.dk >> 2u;
 +    const uint soff = (h * pc.dv + j) * pc.dk;
 +    const uint sbase = soff >> 2u;
 +    const uint vtot = pc.nvh * pc.dv;
++    const bool live = j < pc.dv;
 +
-+    // Batched prefill (leg48): loop tokens in-kernel, state stays in SSBO.
-+    // Decode: ntok=1 with per-token binds, loop runs once.
-+    for (uint tok = 0u; tok < pc.ntok; ++tok) {
-+        const uint qo = tok * pc.qstride + kh * pc.dk;
-+        const uint ko = qo + pc.nkh * pc.dk;  // KEYD
-+        const uint bo = tok * pc.bstride + h;
-+        const float beta = sigmoid(beta_[bo]);
-+        const float decay = exp(alog[h] * softplus(alpha[bo + pc.nvh] + dtb[h]));
-+        float kv = 0.0;
-+        for (uint i4 = 0u; i4 < dk4; ++i4) {
-+            vec4 s = state4[sbase + i4] * decay;
-+            state4[sbase + i4] = s;
-+            kv += dot(s, vec4(k[ko + i4 * 4u], k[ko + i4 * 4u + 1u], k[ko + i4 * 4u + 2u], k[ko + i4 * 4u + 3u]));
++    for (uint t0 = 0u; t0 < pc.ntok; t0 += C) {
++        const uint cn = min(C, pc.ntok - t0);
++        // load K/Q tiles (thread j = dk column-block j; also for j>=dv: harmless)
++        for (uint c = 0u; c < C; ++c) {
++            const uint tok = t0 + c;
++            vec4 kv = vec4(0.0), qv = vec4(0.0);
++            if (tok < pc.ntok) {
++                const uint ko = tok * pc.qstride + pc.nkh * pc.dk + kh * pc.dk;
++                const uint qo = tok * pc.qstride + kh * pc.dk;
++                if (j < dk4) {
++                    kv = vec4(k[ko + j * 4u], k[ko + j * 4u + 1u], k[ko + j * 4u + 2u], k[ko + j * 4u + 3u]);
++                    qv = vec4(q[qo + j * 4u], q[qo + j * 4u + 1u], q[qo + j * 4u + 2u], q[qo + j * 4u + 3u]);
++                }
++            }
++            if (j < dk4) { Ksh[c][j] = kv; Qsh[c][j] = qv; }
 +        }
-+        for (uint i = dk4 * 4u; i < pc.dk; ++i) {
-+            float s = state4[sbase][i >> 2u] * decay;
-+            state4[sbase][i >> 2u] = s;
-+            kv += s * k[ko + i];
++        if (j == 0u) {
++            float G = 0.0;
++            for (uint c = 0u; c < C; ++c) {
++                const uint tok = t0 + c;
++                float b = 0.0, g = 0.0;
++                if (tok < pc.ntok) {
++                    const uint bo = tok * pc.bstride + h;
++                    b = sigmoid(beta_[bo]);
++                    g = alog[h] * softplus(alpha[bo + pc.nvh] + dtb[h]);
++                }
++                sh_beta[c] = b;
++                G += g;
++                sh_G[c] = G;
++                sh_g[c] = exp(G);
++            }
++            const float Gl = sh_G[cn - 1u];
++            for (uint c = 0u; c < C; ++c) sh_sc[c] = exp(Gl - sh_G[c]);
 +        }
-+        const float delta = beta * (v[tok * pc.qstride + 2u * pc.dk * pc.nkh + h * pc.dv + j] - kv);
-+        float yv = 0.0;
-+        for (uint i4 = 0u; i4 < dk4; ++i4) {
-+            vec4 s = state4[sbase + i4] + delta * vec4(k[ko + i4 * 4u], k[ko + i4 * 4u + 1u], k[ko + i4 * 4u + 2u], k[ko + i4 * 4u + 3u]);
-+            state4[sbase + i4] = s;
-+            yv += dot(s, vec4(q[qo + i4 * 4u], q[qo + i4 * 4u + 1u], q[qo + i4 * 4u + 2u], q[qo + i4 * 4u + 3u]));
++        barrier();
++        // Grams (only lower triangle entries used)
++        for (uint p = j; p < C * C; p += 128u) {
++            const uint t = p >> 4u, s = p & 15u;
++            float akk = 0.0, aqk = 0.0;
++            for (uint i4 = 0u; i4 < dk4; ++i4) {
++                akk += dot(Ksh[s][i4], Ksh[t][i4]);
++                aqk += dot(Ksh[s][i4], Qsh[t][i4]);
++            }
++            Gkk[t][s] = akk; Gqk[t][s] = aqk;
 +        }
-+        for (uint i = dk4 * 4u; i < pc.dk; ++i) {
-+            float s = state4[sbase][i >> 2u] + delta * k[ko + i];
-+            state4[sbase][i >> 2u] = s;
-+            yv += s * q[qo + i];
++        barrier();
++        // RHS_t = beta_t*(v_t[j] - g_t * (S0.k_t)[j])  into Ush[t][j]; solve in place
++        {
++            float s0k[16];
++            for (uint c = 0u; c < C; ++c) s0k[c] = 0.0;
++            if (live) {
++                for (uint i4 = 0u; i4 < dk4; ++i4) {
++                    const vec4 sv = state4[sbase + i4];
++                    for (uint c = 0u; c < C; ++c) s0k[c] += dot(sv, Ksh[c][i4]);
++                }
++            }
++            for (uint t = 0u; t < C; ++t) {
++                const uint tok = t0 + t;
++                float u = 0.0;
++                if (live && tok < pc.ntok) {
++                    const float vj = v[tok * pc.qstride + 2u * pc.dk * pc.nkh + h * pc.dv + j];
++                    u = sh_beta[t] * (vj - sh_g[t] * s0k[t]);
++                    for (uint s = 0u; s < t; ++s)
++                        u -= Gkk[t][s] * sh_beta[t] * exp(sh_G[t] - sh_G[s]) * Ush[s][j];
++                }
++                Ush[t][j] = u;
++            }
 +        }
-+        yv *= pc.qscale;
-+        const uint ooff = tok * vtot + h * pc.dv + j;
-+        y[ooff] = yv;
-+        oout[ooff] = yv * sigmoid(z[ooff]);
++        // outputs: y_t = g_t*S0.q_t + sum_{s<=t} Gqk[t][s]*exp(G_t-G_s)*U_s[j]
++        if (live) {
++            float s0q[16];
++            for (uint c = 0u; c < C; ++c) s0q[c] = 0.0;
++            for (uint i4 = 0u; i4 < dk4; ++i4) {
++                const vec4 sv = state4[sbase + i4];
++                for (uint c = 0u; c < C; ++c) s0q[c] += dot(sv, Qsh[c][i4]);
++            }
++            for (uint t = 0u; t < cn; ++t) {
++                const uint tok = t0 + t;
++                float acc = sh_g[t] * s0q[t];
++                for (uint s = 0u; s <= t; ++s)
++                    acc += Gqk[t][s] * exp(sh_G[t] - sh_G[s]) * Ush[s][j];
++                const float yv = acc * pc.qscale;
++                const uint ooff = tok * vtot + h * pc.dv + j;
++                y[ooff] = yv;
++                oout[ooff] = yv * sigmoid(z[ooff]);
++            }
++        }
++        // state update: S = g_C*S + sum_s exp(G_C-G_s) * U_s[j] (x) k_s
++        if (live) {
++            const float gC = sh_g[cn - 1u];
++            for (uint i4 = 0u; i4 < dk4; ++i4) {
++                vec4 sv = state4[sbase + i4] * gC;
++                for (uint s = 0u; s < cn; ++s)
++                    sv += (Ush[s][j] * sh_sc[s]) * Ksh[s][i4];
++                state4[sbase + i4] = sv;
++            }
++        }
++        barrier();
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/gdn_step.spv b/engine/vulkan/shaders/q4/gdn_step.spv
 new file mode 100644
-index 0000000..6aa1f04
+index 0000000..62b305e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_step.spv differ
 diff --git a/engine/vulkan/shaders/q4/hc_combine.comp b/engine/vulkan/shaders/q4/hc_combine.comp
 new file mode 100644
