@@ -4960,10 +4960,10 @@ index 6707c27..7ffacdc 100644
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
 diff --git a/engine/vulkan/gen_iqgemm2.py b/engine/vulkan/gen_iqgemm2.py
 new file mode 100644
-index 0000000..2cb506c
+index 0000000..b1fb4c3
 --- /dev/null
 +++ b/engine/vulkan/gen_iqgemm2.py
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,261 @@
 +def grab_tables(path, names):
 +    s = open(path).read()
 +    out = []
@@ -4988,8 +4988,7 @@ index 0000000..2cb506c
 +layout(set = 0, binding = 1) readonly buffer A {{ int8_t a[]; }};
 +layout(set = 0, binding = 2) readonly buffer SX {{ float sx[]; }};
 +layout(set = 0, binding = 3) buffer Y {{ float y[]; }};
-+layout(set = 0, binding = 4) buffer BSCR {{ int8_t bscr[]; }};
-+layout(set = 0, binding = 5) readonly buffer GTAB {{ uvec4 gtab[]; }};
++layout(set = 0, binding = 4) readonly buffer GTAB {{ uvec4 gtab[]; }};
 +layout(push_constant) uniform PC {{ uint N; uint K; }} pc;
 +
 +{tables}
@@ -4997,6 +4996,7 @@ index 0000000..2cb506c
 +shared {griddecl}
 +{ksdecl}
 +shared float dg[{dgdecl}];
++shared int8_t bscr[{bscrn}];  // per-WG dequant tile in shared (leg72)
 +shared int32_t tmps[4096];
 +
 +uint rdbyte(uint byteidx) {{
@@ -5046,14 +5046,13 @@ index 0000000..2cb506c
 +{dequant}
 +            }} else {{
 +                {zerodg}
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * {bscrn}u + (h * 16u + jj) * 128u + n] = int8_t(0);
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[(h * 16u + jj) * 128u + n] = int8_t(0);
 +                {zerodg2}
 +            }}
 +        }}
-+        memoryBarrierBuffer();
 +        barrier();
 +{steps}
-+        barrier();
++        // (leg86: trailing barrier removed, dg double-buffered)
 +    }}
 +    for (uint e = 0u; e < 8u; ++e) {{
 +        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
@@ -5069,7 +5068,7 @@ index 0000000..2cb506c
 +        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +        coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+        coopMatLoad(fb, bscr, wgid * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(fb, bscr, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +        barrier();
@@ -5077,7 +5076,7 @@ index 0000000..2cb506c
 +        for (uint e = 0u; e < 8u; ++e) {
 +            const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
 +            const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-+            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
++            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][n];
 +        }'''
 +
 +def steps_double():
@@ -5087,7 +5086,7 @@ index 0000000..2cb506c
 +            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+            coopMatLoad(fb, bscr, wgid * 8192u + {s}u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, {s}u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -5096,7 +5095,7 @@ index 0000000..2cb506c
 +            for (uint e = 0u; e < 8u; ++e) {{
 +                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
 +                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[{s}][n];
++                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][{s}][n];
 +            }}
 +            barrier();
 +        }}""")
@@ -5108,10 +5107,10 @@ index 0000000..2cb506c
 +            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
 +            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
-+            coopMatLoad(fb, bscr, wgid * 8192u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-+            coopMatLoad(fb, bscr, wgid * 8192u + 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u + 2048u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +            barrier();
@@ -5120,16 +5119,16 @@ index 0000000..2cb506c
 +                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
 +                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +                const float sxm = sx[(arow + m) * ng + chunk];
-+                accr[e] += sxm * (dg[0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
-+                                + dg[1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
++                accr[e] += sxm * (dg[chunk & 1u][0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
++                                + dg[chunk & 1u][1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
 +            }
-+            barrier();
++            // (leg86: fused trailing barrier removed)
 +        }"""
 +
 +def gen(name, disp, bs, tables, griddecl, ksdecl, gridload, dequant, two):
-+    dgdecl = '2][128' if two else '128'
-+    zerodg = 'dg[h][n] = 0.0;' if two else 'dg[n] = 0.0;'
-+    zerodg2 = 'for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);\n                dg[1u - h][n] = 0.0;' if two else ''
++    dgdecl = '2][2][128' if two else '2][128'
++    zerodg = 'dg[(k0 >> 5u) & 1u][h][n] = 0.0;' if two else 'dg[(k0 >> 5u) & 1u][n] = 0.0;'
++    zerodg2 = 'for (uint jj = 0u; jj < 16u; ++jj) bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);\n                dg[(k0 >> 5u) & 1u][1u - h][n] = 0.0;' if two else ''
 +    s = SKEL.format(name=name, disp=disp, extra=' x2 half-tiles (two db scales per chunk)' if two else '',
 +                    tables=tables, griddecl=griddecl, ksdecl=ksdecl, dgdecl=dgdecl,
 +                    gridload=gridload, bs=bs, bscrn=('8192' if two else '4096'),
@@ -5145,7 +5144,7 @@ index 0000000..2cb506c
 +deq = '''                const uint aux0 = get32(bb + 2u + ib * 8u);
 +                const uint aux1 = get32(bb + 6u + ib * 8u);
 +                const float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
-+                dg[n] = db;
++                dg[(k0 >> 5u) & 1u][n] = db;
 +                for (uint jj = 0u; jj < 16u; ++jj) {
 +                    const uint j = h * 16u + jj;
 +                    const uint sub = j >> 3u, l = j & 7u;
@@ -5155,7 +5154,7 @@ index 0000000..2cb506c
 +                    const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
 +                    const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[j * 128u + n] = int8_t(v);
 +                }'''
 +gen('iq2xxs', 'IQ2_XXS', 66, tab, 'uint gridLO[256]; shared uint gridHI[256];', 'shared uint kstab[32];',
 +    'if (t < 256u) { gridLO[t] = IQ2XXS_GRID_LO[t]; gridHI[t] = IQ2XXS_GRID_HI[t]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)
@@ -5164,7 +5163,7 @@ index 0000000..2cb506c
 +tab = grab_tables('shaders/q4/iq2xs_mv.comp', ['IQ2XS_GRID_LO', 'IQ2XS_GRID_HI', 'KSIGNS'])
 +deq = '''                const uint sb = rdbyte(bb + 66u + ib);
 +                const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-+                dg[h][n] = db;
++                dg[(k0 >> 5u) & 1u][h][n] = db;
 +                const uint q01 = get32(bb + 2u + ib * 8u);
 +                const uint q23 = get32(bb + 6u + ib * 8u);
 +                for (uint jj = 0u; jj < 16u; ++jj) {
@@ -5177,8 +5176,8 @@ index 0000000..2cb506c
 +                    const uint gw = l < 4u ? gridLO[q & 511u] : gridHI[q & 511u];
 +                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
-+                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
++                    bscr[h * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
 +                }'''
 +gen('iq2xs', 'IQ2_XS', 74, tab, 'uint gridLO[512]; shared uint gridHI[512];', 'shared uint kstab[32];',
 +    'for (uint i = t; i < 512u; i += 256u) { gridLO[i] = IQ2XS_GRID_LO[i]; gridHI[i] = IQ2XS_GRID_HI[i]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, True)
@@ -5187,7 +5186,7 @@ index 0000000..2cb506c
 +tab = grab_tables('shaders/q4/iq2s_mv.comp', ['IQ2S_GRID_LO', 'IQ2S_GRID_HI'])
 +deq = '''                const uint sb = rdbyte(bb + 74u + ib);
 +                const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-+                dg[h][n] = db;
++                dg[(k0 >> 5u) & 1u][h][n] = db;
 +                const uint qh = rdbyte(bb + 66u + ib);
 +                const uint qs4 = get32(bb + 2u + ib * 4u);
 +                const uint signs4 = get32(bb + 34u + ib * 4u);
@@ -5199,8 +5198,8 @@ index 0000000..2cb506c
 +                    const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
 +                    const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
-+                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
++                    bscr[h * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
 +                }'''
 +gen('iq2s', 'IQ2_S', 82, tab, 'uint gridLO[1024]; shared uint gridHI[1024];', '',
 +    'for (uint i = t; i < 1024u; i += 256u) { gridLO[i] = IQ2S_GRID_LO[i]; gridHI[i] = IQ2S_GRID_HI[i]; }', deq, 'fused')
@@ -5209,7 +5208,7 @@ index 0000000..2cb506c
 +tab = grab_tables('shaders/q4/iq3xxs_mv.comp', ['IQ3XXS_GRID', 'KSIGNS'])
 +deq = '''                const uint aux = get32(bb + 66u + ib * 4u);
 +                const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
-+                dg[n] = db;
++                dg[(k0 >> 5u) & 1u][n] = db;
 +                const uint qs2 = get32(bb + 2u + ib * 8u);
 +                const uint qs2b = get32(bb + 6u + ib * 8u);
 +                for (uint jj = 0u; jj < 16u; ++jj) {
@@ -5222,7 +5221,7 @@ index 0000000..2cb506c
 +                    const uint w = (l < 4u) ? grid3[i1] : grid3[i2];
 +                    const uint byte = (w >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[j * 128u + n] = int8_t(v);
 +                }'''
 +gen('iq3xxs', 'IQ3_XXS', 98, tab, 'uint grid3[256];', 'shared uint kstab[32];',
 +    'if (t < 256u) grid3[t] = IQ3XXS_GRID[t];\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)
@@ -9657,7 +9656,7 @@ index 0000000..59bdce4
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.comp b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 new file mode 100644
-index 0000000..fc3cbb8
+index 0000000..59a478e
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 @@ -0,0 +1,640 @@
@@ -9675,7 +9674,6 @@ index 0000000..fc3cbb8
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) buffer Y { float y[]; };
-+shared int8_t bscr[8192];  // per-WG dequant tile in shared (leg72)
 +layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 +layout(push_constant) uniform PC { uint N; uint K; } pc;
 +
@@ -10198,7 +10196,8 @@ index 0000000..fc3cbb8
 +
 +shared uint gridLO[1024]; shared uint gridHI[1024];
 +
-+shared float dg[2][128];
++shared float dg[2][2][128];
++shared int8_t bscr[8192];  // per-WG dequant tile in shared (leg72)
 +shared int32_t tmps[4096];
 +
 +uint rdbyte(uint byteidx) {
@@ -10247,7 +10246,7 @@ index 0000000..fc3cbb8
 +                const float d = half_at(bb);
 +                const uint sb = rdbyte(bb + 74u + ib);
 +                const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-+                dg[h][n] = db;
++                dg[(k0 >> 5u) & 1u][h][n] = db;
 +                const uint qh = rdbyte(bb + 66u + ib);
 +                const uint qs4 = get32(bb + 2u + ib * 4u);
 +                const uint signs4 = get32(bb + 34u + ib * 4u);
@@ -10259,14 +10258,14 @@ index 0000000..fc3cbb8
 +                    const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
 +                    const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[ + h * 4096u + j * 128u + n] = int8_t(v);
-+                    bscr[ + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
++                    bscr[h * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
 +                }
 +            } else {
-+                dg[h][n] = 0.0;
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
-+                dg[1u - h][n] = 0.0;
++                dg[(k0 >> 5u) & 1u][h][n] = 0.0;
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[(h * 16u + jj) * 128u + n] = int8_t(0);
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
++                dg[(k0 >> 5u) & 1u][1u - h][n] = 0.0;
 +            }
 +        }
 +        barrier();
@@ -10287,12 +10286,12 @@ index 0000000..fc3cbb8
 +                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
 +                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +                const float sxm = sx[(arow + m) * ng + chunk];
-+                accr[e] += sxm * (dg[0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
-+                                + dg[1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
++                accr[e] += sxm * (dg[chunk & 1u][0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
++                                + dg[chunk & 1u][1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
 +            }
-+            barrier();
++            // (leg86: fused trailing barrier removed)
 +        }
-+        barrier();
++        // (leg86: trailing barrier removed, dg double-buffered)
 +    }
 +    for (uint e = 0u; e < 8u; ++e) {
 +        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
@@ -10303,7 +10302,7 @@ index 0000000..fc3cbb8
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.spv b/engine/vulkan/shaders/q4/iq2s_gemm.spv
 new file mode 100644
-index 0000000..17c5baf
+index 0000000..b2935a1
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
@@ -10932,7 +10931,7 @@ index 0000000..4f6272e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.comp b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
 new file mode 100644
-index 0000000..b163373
+index 0000000..898867f
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
 @@ -0,0 +1,408 @@
@@ -10950,7 +10949,6 @@ index 0000000..b163373
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) buffer Y { float y[]; };
-+shared int8_t bscr[8192];  // per-WG dequant tile in shared (leg72)
 +layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 +layout(push_constant) uniform PC { uint N; uint K; } pc;
 +
@@ -11227,7 +11225,8 @@ index 0000000..b163373
 +
 +shared uint gridLO[512]; shared uint gridHI[512];
 +shared uint kstab[32];
-+shared float dg[2][128];
++shared float dg[2][2][128];
++shared int8_t bscr[8192];  // per-WG dequant tile in shared (leg72)
 +shared int32_t tmps[2048];
 +
 +uint rdbyte(uint byteidx) {
@@ -11277,7 +11276,7 @@ index 0000000..b163373
 +                const float d = half_at(bb);
 +                const uint sb = rdbyte(bb + 66u + ib);
 +                const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-+                dg[h][n] = db;
++                dg[(k0 >> 5u) & 1u][h][n] = db;
 +                const uint q01 = get32(bb + 2u + ib * 8u);
 +                const uint q23 = get32(bb + 6u + ib * 8u);
 +                for (uint jj = 0u; jj < 16u; ++jj) {
@@ -11290,14 +11289,14 @@ index 0000000..b163373
 +                    const uint gw = l < 4u ? gridLO[q & 511u] : gridHI[q & 511u];
 +                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[ + h * 4096u + j * 128u + n] = int8_t(v);
-+                    bscr[ + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
++                    bscr[h * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
 +                }
 +            } else {
-+                dg[h][n] = 0.0;
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
-+                dg[1u - h][n] = 0.0;
++                dg[(k0 >> 5u) & 1u][h][n] = 0.0;
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[(h * 16u + jj) * 128u + n] = int8_t(0);
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
++                dg[(k0 >> 5u) & 1u][1u - h][n] = 0.0;
 +            }
 +        }
 +        barrier();
@@ -11314,7 +11313,7 @@ index 0000000..b163373
 +            for (uint e = 0u; e < 8u; ++e) {
 +                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
 +                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
++                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][0][n];
 +            }
 +            barrier();
 +        }
@@ -11331,11 +11330,11 @@ index 0000000..b163373
 +            for (uint e = 0u; e < 8u; ++e) {
 +                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
 +                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
++                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][1][n];
 +            }
 +            barrier();
 +        }
-+        barrier();
++        // (leg86: trailing barrier removed, dg double-buffered)
 +    }
 +    for (uint e = 0u; e < 8u; ++e) {
 +        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
@@ -11346,7 +11345,7 @@ index 0000000..b163373
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.spv b/engine/vulkan/shaders/q4/iq2xs_gemm.spv
 new file mode 100644
-index 0000000..92e09c1
+index 0000000..5f1ce50
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.comp b/engine/vulkan/shaders/q4/iq2xs_mv.comp
 new file mode 100644
@@ -11730,7 +11729,7 @@ index 0000000..c989a5c
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.comp b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 new file mode 100644
-index 0000000..3ef667c
+index 0000000..fd80505
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 @@ -0,0 +1,256 @@
@@ -11748,7 +11747,6 @@ index 0000000..3ef667c
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) buffer Y { float y[]; };
-+shared int8_t bscr[4096];  // per-WG dequant tile in shared (leg72)
 +layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 +layout(push_constant) uniform PC { uint N; uint K; } pc;
 +
@@ -11897,7 +11895,8 @@ index 0000000..3ef667c
 +
 +shared uint gridLO[256]; shared uint gridHI[256];
 +shared uint kstab[32];
-+shared float dg[128];
++shared float dg[2][128];
++shared int8_t bscr[4096];  // per-WG dequant tile in shared (leg72)
 +shared int32_t tmps[2048];
 +
 +uint rdbyte(uint byteidx) {
@@ -11948,7 +11947,7 @@ index 0000000..3ef667c
 +                const uint aux0 = get32(bb + 2u + ib * 8u);
 +                const uint aux1 = get32(bb + 6u + ib * 8u);
 +                const float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
-+                dg[n] = db;
++                dg[(k0 >> 5u) & 1u][n] = db;
 +                for (uint jj = 0u; jj < 16u; ++jj) {
 +                    const uint j = h * 16u + jj;
 +                    const uint sub = j >> 3u, l = j & 7u;
@@ -11958,11 +11957,11 @@ index 0000000..3ef667c
 +                    const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
 +                    const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[ + j * 128u + n] = int8_t(v);
++                    bscr[j * 128u + n] = int8_t(v);
 +                }
 +            } else {
-+                dg[n] = 0.0;
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
++                dg[(k0 >> 5u) & 1u][n] = 0.0;
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[(h * 16u + jj) * 128u + n] = int8_t(0);
 +                
 +            }
 +        }
@@ -11979,9 +11978,9 @@ index 0000000..3ef667c
 +        for (uint e = 0u; e < 8u; ++e) {
 +            const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
 +            const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-+            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
++            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][n];
 +        }
-+        barrier();
++        // (leg86: trailing barrier removed, dg double-buffered)
 +    }
 +    for (uint e = 0u; e < 8u; ++e) {
 +        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
@@ -11992,7 +11991,7 @@ index 0000000..3ef667c
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.spv b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv
 new file mode 100644
-index 0000000..1f8908d
+index 0000000..7d15b24
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.comp b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
 new file mode 100644
@@ -12249,7 +12248,7 @@ index 0000000..7728c70
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.comp b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
 new file mode 100644
-index 0000000..02f66da
+index 0000000..576293e
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
 @@ -0,0 +1,192 @@
@@ -12267,7 +12266,6 @@ index 0000000..02f66da
 +layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 +layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 +layout(set = 0, binding = 3) buffer Y { float y[]; };
-+shared int8_t bscr[4096];  // per-WG dequant tile in shared (leg72)
 +layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 +layout(push_constant) uniform PC { uint N; uint K; } pc;
 +
@@ -12350,7 +12348,8 @@ index 0000000..02f66da
 +
 +shared uint grid3[256];
 +shared uint kstab[32];
-+shared float dg[128];
++shared float dg[2][128];
++shared int8_t bscr[4096];  // per-WG dequant tile in shared (leg72)
 +shared int32_t tmps[2048];
 +
 +uint rdbyte(uint byteidx) {
@@ -12400,7 +12399,7 @@ index 0000000..02f66da
 +                const float d = half_at(bb);
 +                const uint aux = get32(bb + 66u + ib * 4u);
 +                const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
-+                dg[n] = db;
++                dg[(k0 >> 5u) & 1u][n] = db;
 +                const uint qs2 = get32(bb + 2u + ib * 8u);
 +                const uint qs2b = get32(bb + 6u + ib * 8u);
 +                for (uint jj = 0u; jj < 16u; ++jj) {
@@ -12413,11 +12412,11 @@ index 0000000..02f66da
 +                    const uint w = (l < 4u) ? grid3[i1] : grid3[i2];
 +                    const uint byte = (w >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-+                    bscr[ + j * 128u + n] = int8_t(v);
++                    bscr[j * 128u + n] = int8_t(v);
 +                }
 +            } else {
-+                dg[n] = 0.0;
-+                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
++                dg[(k0 >> 5u) & 1u][n] = 0.0;
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[(h * 16u + jj) * 128u + n] = int8_t(0);
 +                
 +            }
 +        }
@@ -12434,9 +12433,9 @@ index 0000000..02f66da
 +        for (uint e = 0u; e < 8u; ++e) {
 +            const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
 +            const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-+            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
++            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][n];
 +        }
-+        barrier();
++        // (leg86: trailing barrier removed, dg double-buffered)
 +    }
 +    for (uint e = 0u; e < 8u; ++e) {
 +        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
@@ -12447,7 +12446,7 @@ index 0000000..02f66da
 +}
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.spv b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv
 new file mode 100644
-index 0000000..e06d1e2
+index 0000000..d16175f
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.comp b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
 new file mode 100644
@@ -12921,10 +12920,10 @@ index 0000000..97863aa
 Binary files /dev/null and b/engine/vulkan/shaders/q4/ple_gate.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_gemm.comp b/engine/vulkan/shaders/q4/q4k_gemm.comp
 new file mode 100644
-index 0000000..3488854
+index 0000000..d83dace
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q4k_gemm.comp
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,135 @@
 +#version 450
 +// q4k_gemm.comp - prefill GEMM: Y = X[M][K] @ Q4_K W^T, W rows = N outputs.
 +// X is pre-quantized int8 (q8_act) with per-(row,32-group) scales SX[M][K/32].
@@ -12946,8 +12945,8 @@ index 0000000..3488854
 +layout(set = 0, binding = 4) readonly buffer SUMA { int suma[]; };
 +layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
 +
-+shared float dg[32];            // per-col d*scale for current chunk
-+shared float dm[32];            // per-col dmin*minscale for current chunk
++shared float dg[2][32];  // double-buffered (leg86 probe)            // per-col d*scale for current chunk
++shared float dm[2][32];            // per-col dmin*minscale for current chunk
 +shared int32_t tmps[2048];      // per-subgroup int32 tiles [sg][16][16] flat
 +
 +void scale_min_of(uint j, uint s0, uint s1, uint s2, uint s3, uint s4, uint s5,
@@ -13008,11 +13007,11 @@ index 0000000..3488854
 +                           s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
 +                uint dq, mq;
 +                scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
-+                dg[t] = d * float(dq);
-+                dm[t] = dmin * float(mq);
++                dg[(k0 >> 5u) & 1u][t] = d * float(dq);
++                dm[(k0 >> 5u) & 1u][t] = dmin * float(mq);
 +            } else {
-+                dg[t] = 0.0;
-+                dm[t] = 0.0;
++                dg[(k0 >> 5u) & 1u][t] = 0.0;
++                dm[(k0 >> 5u) & 1u][t] = 0.0;
 +            }
 +        }
 +        // 2) dequant B tile: 1024 elems, 4 per thread. idx -> j=idx>>5 (k), n=idx&31
@@ -13048,9 +13047,8 @@ index 0000000..3488854
 +            const uint col = (t & 15u) | ((a & 1u) << 4u);
 +            const uint s2 = (row >> 4u) * 2u + (col >> 4u);
 +            const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
-+            accr[a] += sx[(m0 + row) * ng + chunk] * (dg[col] * tv - dm[col] * float(suma[(m0 + row) * ng + chunk]));
++            accr[a] += sx[(m0 + row) * ng + chunk] * (dg[chunk & 1u][col] * tv - dm[chunk & 1u][col] * float(suma[(m0 + row) * ng + chunk]));
 +        }
-+        barrier();
 +    }
 +    // 5) store guarded (register accumulator, conflict-free ownership)
 +    {
@@ -13064,7 +13062,7 @@ index 0000000..3488854
 \ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q4k_gemm.spv b/engine/vulkan/shaders/q4/q4k_gemm.spv
 new file mode 100644
-index 0000000..c7b8e1f
+index 0000000..d547ef4
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.comp b/engine/vulkan/shaders/q4/q4k_mv.comp
 new file mode 100644
@@ -13170,7 +13168,7 @@ index 0000000..3dd1325
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5_gemm.comp b/engine/vulkan/shaders/q4/q5_gemm.comp
 new file mode 100644
-index 0000000..1aa20fb
+index 0000000..c28953e
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q5_gemm.comp
 @@ -0,0 +1,134 @@
@@ -13195,8 +13193,8 @@ index 0000000..1aa20fb
 +layout(set = 0, binding = 4) readonly buffer SUMA { int suma[]; };
 +layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
 +
-+shared float dg[32];            // per-col d*scale for current chunk
-+shared float dm[32];            // per-col dmin*minscale for current chunk
++shared float dg[2][32];  // double-buffered (leg86)            // per-col d*scale for current chunk
++shared float dm[2][32];  // double-buffered (leg86)            // per-col dmin*minscale for current chunk
 +shared int32_t tmps[2048];      // per-subgroup int32 tiles [sg][16][16] flat
 +
 +void scale_min_of(uint j, uint s0, uint s1, uint s2, uint s3, uint s4, uint s5,
@@ -13257,11 +13255,11 @@ index 0000000..1aa20fb
 +                           s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
 +                uint dq, mq;
 +                scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
-+                dg[t] = d * float(dq);
-+                dm[t] = dmin * float(mq);
++                dg[(k0 >> 5u) & 1u][t] = d * float(dq);
++                dm[(k0 >> 5u) & 1u][t] = dmin * float(mq);
 +            } else {
-+                dg[t] = 0.0;
-+                dm[t] = 0.0;
++                dg[(k0 >> 5u) & 1u][t] = 0.0;
++                dm[(k0 >> 5u) & 1u][t] = 0.0;
 +            }
 +        }
 +        // 2) dequant B tile: 1024 elems, 4 per thread. idx -> j=idx>>5 (k), n=idx&31
@@ -13297,9 +13295,9 @@ index 0000000..1aa20fb
 +            const uint col = (t & 15u) | ((a & 1u) << 4u);
 +            const uint s2 = (row >> 4u) * 2u + (col >> 4u);
 +            const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
-+            accr[a] += sx[(m0 + row) * ng + chunk] * (dg[col] * tv - dm[col] * float(suma[(m0 + row) * ng + chunk]));
++            accr[a] += sx[(m0 + row) * ng + chunk] * (dg[chunk & 1u][col] * tv - dm[chunk & 1u][col] * float(suma[(m0 + row) * ng + chunk]));
 +        }
-+        barrier();
++        // (leg86: trailing barrier removed, dg double-buffered)
 +    }
 +    // 5) store guarded (register accumulator, conflict-free ownership)
 +    for (uint a = 0u; a < 8u; ++a) {
@@ -13311,7 +13309,7 @@ index 0000000..1aa20fb
 \ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q5_gemm.spv b/engine/vulkan/shaders/q4/q5_gemm.spv
 new file mode 100644
-index 0000000..9116e49
+index 0000000..61a5cb8
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q5_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5k_logits.comp b/engine/vulkan/shaders/q4/q5k_logits.comp
 new file mode 100644
@@ -13434,7 +13432,7 @@ index 0000000..5c51bd7
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q5k_logits.spv differ
 diff --git a/engine/vulkan/shaders/q4/q6_gemm.comp b/engine/vulkan/shaders/q4/q6_gemm.comp
 new file mode 100644
-index 0000000..c031d15
+index 0000000..a55abfc
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q6_gemm.comp
 @@ -0,0 +1,111 @@
@@ -13456,7 +13454,7 @@ index 0000000..c031d15
 +shared int8_t bscr[2048];  // per-WG dequant tile in shared (leg72)
 +layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
 +
-+shared float dg[2][32];
++shared float dg[2][2][32];  // [chunkpar][hf][col] (leg86)
 +shared int32_t tmps[2048];
 +
 +uint rdbyte(uint byteidx) {
@@ -13495,9 +13493,9 @@ index 0000000..c031d15
 +            if (gn < pc.N) {
 +                const uint bb = gn * nb * 210u + blk * 210u;
 +                const float d = unpackHalf2x16(rdbyte(bb + 208u) | (rdbyte(bb + 209u) << 8u)).x;
-+                dg[0][t] = d * float(s8of(rdbyte(bb + 192u + sc0)));
-+                dg[1][t] = d * float(s8of(rdbyte(bb + 192u + sc1)));
-+            } else { dg[0][t] = 0.0; dg[1][t] = 0.0; }
++                dg[(k0 >> 5u) & 1u][0][t] = d * float(s8of(rdbyte(bb + 192u + sc0)));
++                dg[(k0 >> 5u) & 1u][1][t] = d * float(s8of(rdbyte(bb + 192u + sc1)));
++            } else { dg[(k0 >> 5u) & 1u][0][t] = 0.0; dg[(k0 >> 5u) & 1u][1][t] = 0.0; }
 +        }
 +        // dequant full 32x32 tile into two half-tiles (zero-padded opposite halves)
 +        for (uint e = 0u; e < 4u; ++e) {
@@ -13537,11 +13535,11 @@ index 0000000..c031d15
 +            const uint col = (t & 15u) | ((a & 1u) << 4u);
 +                const uint s2 = (row >> 4u) * 2u + (col >> 4u);
 +                const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
-+                accr[a] += sx[(m0 + row) * ng + chunk] * dg[hf][col] * tv;
++                accr[a] += sx[(m0 + row) * ng + chunk] * dg[chunk & 1u][hf][col] * tv;
 +            }
 +            barrier();
 +        }
-+        barrier();
++        // (leg86: trailing barrier removed, dg double-buffered)
 +    }
 +    for (uint a = 0u; a < 8u; ++a) {
 +            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
@@ -13552,7 +13550,7 @@ index 0000000..c031d15
 \ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q6_gemm.spv b/engine/vulkan/shaders/q4/q6_gemm.spv
 new file mode 100644
-index 0000000..8b6d36e
+index 0000000..5ab9c38
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q6_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q6k_mv.comp b/engine/vulkan/shaders/q4/q6k_mv.comp
 new file mode 100644
@@ -13770,7 +13768,7 @@ index 0000000..b35156a
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_act.spv differ
 diff --git a/engine/vulkan/shaders/q4/q8_gemm.comp b/engine/vulkan/shaders/q4/q8_gemm.comp
 new file mode 100644
-index 0000000..fa3731b
+index 0000000..6280e67
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q8_gemm.comp
 @@ -0,0 +1,87 @@
@@ -13793,7 +13791,7 @@ index 0000000..fa3731b
 +shared int8_t bscr[1024];  // per-WG dequant tile in shared (leg72)
 +layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; float oscale; uint ys; } pc;
 +
-+shared float dg[32];
++shared float dg[2][32];  // double-buffered (leg86)
 +shared int32_t tmps[2048];
 +
 +uint rdbyte(uint byteidx) {
@@ -13821,8 +13819,8 @@ index 0000000..fa3731b
 +            if (gn < pc.N) {
 +                const uint bb = gn * nb * 34u + blk * 34u;
 +                const uint hw = rdbyte(bb) | (rdbyte(bb + 1u) << 8u);
-+                dg[t] = unpackHalf2x16(hw).x;
-+            } else dg[t] = 0.0;
++                dg[(k0 >> 5u) & 1u][t] = unpackHalf2x16(hw).x;
++            } else dg[(k0 >> 5u) & 1u][t] = 0.0;
 +        }
 +        for (uint e = 0u; e < 4u; ++e) {
 +            const uint idx = t * 4u + e;
@@ -13851,9 +13849,9 @@ index 0000000..fa3731b
 +            const uint col = (t & 15u) | ((a & 1u) << 4u);
 +            const uint s2 = (row >> 4u) * 2u + (col >> 4u);
 +            const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
-+            accr[a] += sx[(m0 + row) * ng + chunk] * dg[col] * tv;
++            accr[a] += sx[(m0 + row) * ng + chunk] * dg[chunk & 1u][col] * tv;
 +        }
-+        barrier();
++        // (leg86: trailing barrier removed, dg double-buffered)
 +    }
 +    for (uint a = 0u; a < 8u; ++a) {
 +            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
@@ -13864,7 +13862,7 @@ index 0000000..fa3731b
 \ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q8_gemm.spv b/engine/vulkan/shaders/q4/q8_gemm.spv
 new file mode 100644
-index 0000000..257135b
+index 0000000..056362b
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/qsa_attn.comp b/engine/vulkan/shaders/q4/qsa_attn.comp
 new file mode 100644
@@ -14541,10 +14539,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..856cc91
+index 0000000..a535bae
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,1157 @@
+@@ -0,0 +1,1161 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -15025,8 +15023,12 @@ index 0000000..856cc91
 +        flushsync();  // host reads idx/wsel below; experts staged before more tape
 +        const auto route_t0 = std::chrono::steady_clock::now();  // GPU queue drained here: host window below is pure bubble
 +        cur_seg = "expert";
-+        std::memset(block.ptr, 0, NE * 4);
-+        const uint32_t* eidx = idxbuf.as<uint32_t>();
++        {   vk::Dispatch d; d.p = &pipe["fill_zero"];  // leg84: GPU zero (host BAR memset was 33us/layer)
++            d.args = {vk::Arg::B(block), vk::Arg::V(NE / 4)};
++            d.grid[0] = (NE / 4 + 255) / 256; d.tg[0] = 256; run1(d); }
++        uint32_t eidx_buf[KUSE];
++        std::memcpy(eidx_buf, idxbuf.ptr, KUSE * 4);  // leg84: one wide BAR read vs 8 scalar loads
++        const uint32_t* eidx = eidx_buf;
 +        {
 +            const bool prof = std::getenv("Q4RUN_PROFILE") != nullptr;
 +            const q4gguf::Tensor* tg_all = T(blk(il, "ffn_gate_exps.weight"));
