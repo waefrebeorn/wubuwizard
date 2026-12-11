@@ -11349,10 +11349,10 @@ index 0000000..5f1ce50
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.comp b/engine/vulkan/shaders/q4/iq2xs_mv.comp
 new file mode 100644
-index 0000000..687b4f5
+index 0000000..da9126a
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xs_mv.comp
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,371 @@
 +// iq2xs_mv.comp - canonical kernel (leg29 v2: 16 rows/WG, 16elem/thread, vec4 x, uvec2 grid - ggml MMV pattern); grid staged in shared - IQ2_XS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 +// One thread per output row. Block = 74 bytes / 256 elems: d(fp16) + qs[32]u16
 +// + scales[8]. Per uint16: grid idx = q&511 (iq2xs_grid[512], 8 int8 magnitudes
@@ -11368,8 +11368,9 @@ index 0000000..687b4f5
 +layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +layout(set = 0, binding = 3) readonly buffer IDX { uint idx[]; };  // group->expert (use_idx)
++layout(set = 0, binding = 4) readonly buffer YOFF { uint yoff[]; };  // group->y row offset (leg87)
 +
-+layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; uint use_idx; } pc;
++layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; uint use_idx; uint use_yoff; } pc;  // use_yoff/yofftab: batched GU scatter (leg87)
 +
 +const uint IQ2XS_GRID_LO[512] = uint[512](
 +        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -11721,11 +11722,11 @@ index 0000000..687b4f5
 +    barrier();
 +    if (itid < 2u) red[t] += red[t + 2u];
 +    barrier();
-+    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
++    if (itid == 0u && live) y[pc.use_yoff != 0u ? yoff[ex] + lrow : row] = red[t] + red[t + 1u];
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.spv b/engine/vulkan/shaders/q4/iq2xs_mv.spv
 new file mode 100644
-index 0000000..c989a5c
+index 0000000..a6b8f43
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.comp b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 new file mode 100644
@@ -11995,10 +11996,10 @@ index 0000000..7d15b24
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.comp b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
 new file mode 100644
-index 0000000..2cb79af
+index 0000000..82bbdca
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,244 @@
 +// iq2xxs_mv.comp - canonical kernel (leg29: 16 rows/WG, 16 elems/thread, vec4 activations, uvec2 grid load - ggml MMV pattern); grid+ksigns staged in shared once per WG - IQ2_XXS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 +// One thread per output row. Block = 66 bytes / 256 elems: d(fp16) + qs[32]u16.
 +// Per 32-group (ib32): aux0 = qs words 4*ib32..+1 (grid index bytes aux8[l]),
@@ -12016,8 +12017,9 @@ index 0000000..2cb79af
 +layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +layout(set = 0, binding = 3) readonly buffer IDX { uint idx[]; };  // group->expert (use_idx)
++layout(set = 0, binding = 4) readonly buffer YOFF { uint yoff[]; };  // group->y row offset (leg87)
 +
-+layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; uint use_idx; } pc;
++layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; uint use_idx; uint use_yoff; } pc;  // use_yoff/yofftab: batched GU scatter (leg87)
 +
 +const uint IQ2XXS_GRID_LO[256] = uint[256](
 +        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -12240,11 +12242,11 @@ index 0000000..2cb79af
 +    barrier();
 +    if (itid < 2u) red[t] += red[t + 2u];
 +    barrier();
-+    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
++    if (itid == 0u && live) y[pc.use_yoff != 0u ? yoff[ex] + lrow : row] = red[t] + red[t + 1u];
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.spv b/engine/vulkan/shaders/q4/iq2xxs_mv.spv
 new file mode 100644
-index 0000000..7728c70
+index 0000000..35da29e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.comp b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
 new file mode 100644
@@ -14539,10 +14541,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..a535bae
+index 0000000..fb62f2d
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,1161 @@
+@@ -0,0 +1,1188 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -14647,6 +14649,10 @@ index 0000000..a535bae
 +        d.args.push_back(vk::Arg::V(rows));                              // rows_per
 +        d.args.push_back(vk::Arg::B(X, xoff));                           // IDX dummy (use_idx=0)
 +        d.args.push_back(vk::Arg::V(0u));                                // use_idx
++        if (type == 16 || type == 17) {                                  // leg87 YOFF dummy
++            d.args.push_back(vk::Arg::B(X, xoff));
++            d.args.push_back(vk::Arg::V(0u));                            // use_yoff
++        }
 +    }
 +    d.grid[0] = (type == 16 || type == 17 || type == 22 || type == 18 || type == 12) ? (rows + 15) / 16
 +                    : (type == 14 || type == 8 || type == 0)
@@ -14762,6 +14768,10 @@ index 0000000..a535bae
 +            pool_u = ctx.alloc(pool_cap * mu);
 +            pool_dn = ctx.alloc(pool_cap * md);
 +            slotidx = ctx.alloc(64);
++            yofftab = ctx.alloc(64);
++            slotidx2 = ctx.alloc(64);
++            yofftab2 = ctx.alloc(64);
++            slotidx3 = ctx.alloc(64);
 +            std::fprintf(stderr, "runner: expert pool cap=%zu slots (%.2f GiB budget)\n",
 +                         pool_cap, budget / 1073741824.0);
 +        }
@@ -15051,6 +15061,18 @@ index 0000000..a535bae
 +                    gemv(pool_g, mixed, eg, tg_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebg, 0, (size_t)s * FF * 4);
 +                    gemv(pool_u, mixed, eu, tu_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebu, 0, (size_t)s * FF * 4);
 +                };
++                // Leg87: batched gate/up for hit/miss subsets (one IDX+YOFF gemv_x
++                // per kind instead of 2 dispatches/slot). Falls back to singles
++                // unless gate/up types are IQ2XXS/IQ2XS (YOFF-capable kernels).
++                const bool gu_batch = (tg_all->type == 16 && tu_all->type == 16);  // IQ2XXS gate+up in this model
++                uint32_t hit_s[KUSE]; uint32_t nhit = 0;
++                auto batch_gu = [&](const uint32_t* ss, uint32_t n, vk::Buffer& stab, vk::Buffer& ytab) {
++                    if (!n) return;
++                    uint32_t* sp = stab.as<uint32_t>(); uint32_t* yp = ytab.as<uint32_t>();
++                    for (uint32_t i = 0; i < n; ++i) { sp[i] = slots[ss[i]]; yp[i] = ss[i] * FF; }
++                    gemv_x(pool_g, mixed, eg, tg_all->type, NE, FF, n, (uint32_t)pool_ebg, 0, 0, 0, &stab, &ytab);
++                    gemv_x(pool_u, mixed, eu, tu_all->type, NE, FF, n, (uint32_t)pool_ebu, 0, 0, 0, &stab, &ytab);
++                };
 +                for (uint32_t s = 0; s < KUSE; ++s) {
 +                    const uint32_t e = eidx[s] % NEXP;
 +                    const uint32_t key = keys[s];
@@ -15060,7 +15082,8 @@ index 0000000..a535bae
 +                        slots[s] = it->second.first;
 +                        pool_lru.erase(it->second.second);
 +                        it->second.second = pool_lru.insert(pool_lru.begin(), key);
-+                        record_gu(s, slots[s]);
++                        if (gu_batch) hit_s[nhit++] = s;  // batched after loop (leg87)
++                        else record_gu(s, slots[s]);
 +                    } else {
 +                        ++pool_miss;
 +                        uint32_t slot;
@@ -15091,6 +15114,7 @@ index 0000000..a535bae
 +                    }
 +                }
 +                if (prof) prof_route_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count();
++                if (gu_batch) batch_gu(hit_s, nhit, slotidx2, yofftab2);  // own tables: miss writes below can't race (leg87)
 +                if (nmiss) {
 +                    flush();  // hit GEMVs executing on GPU during miss staging below
 +                    for (uint32_t m = 0; m < nmiss; ++m) {
@@ -15102,7 +15126,8 @@ index 0000000..a535bae
 +                        std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
 +                                    (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
 +                    }
-+                    for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
++                    if (gu_batch) batch_gu(miss_s, nmiss, slotidx, yofftab);
++                    else for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
 +                }
 +            }
 +            if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -15111,9 +15136,9 @@ index 0000000..a535bae
 +                d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
 +            {   // batched down-experts (leg76): one gemv_x dispatch for all
 +                // KUSE slots via GPU slot table (was 8 single gemv dispatches).
-+                uint32_t* sp = slotidx.as<uint32_t>();
++                uint32_t* sp = slotidx3.as<uint32_t>();
 +                for (uint32_t s = 0; s < KUSE; ++s) sp[s] = slots[s];
-+                gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, &slotidx);
++                gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, &slotidx3);
 +            }
 +            {   vk::Dispatch d; d.p = &pipe["wacc"];
 +                d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
@@ -15232,7 +15257,7 @@ index 0000000..a535bae
 +
 +void Runner::gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
 +                    uint32_t n_in, uint32_t rows_per, uint32_t ntok, uint32_t estr, uint32_t xstride,
-+                    size_t yoff, size_t xoff, const vk::Buffer* IDX) {
++                    size_t yoff, size_t xoff, const vk::Buffer* IDX, const vk::Buffer* YOFF) {
 +    const char* nm = nullptr;
 +    switch (type) {
 +        case 16: nm = "iq2xxs_mv"; break;
@@ -15246,6 +15271,10 @@ index 0000000..a535bae
 +    d.args = {vk::Arg::B(W), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows),
 +              vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per),
 +              vk::Arg::B(IDX ? *IDX : X), vk::Arg::V(IDX ? 1u : 0u)};
++    if (type == 16 || type == 17) {  // leg87: YOFF binding/push (kernels carry use_yoff)
++        d.args.push_back(vk::Arg::B(YOFF ? *YOFF : X));
++        d.args.push_back(vk::Arg::V(YOFF ? 1u : 0u));
++    }
 +    d.grid[0] = (rows + 15) / 16; d.tg[0] = 256; run1(d);
 +}
 +
@@ -15706,10 +15735,10 @@ index 0000000..a535bae
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..5a156ee
+index 0000000..5d7eb1b
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,152 @@
 +// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
 +// per-token expert staging from mmap, sequential tape of the gated q4
 +// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
@@ -15751,7 +15780,7 @@ index 0000000..5a156ee
 +    vk::Buffer ple_emb, ple_key, ple_val, ple_kn, ple_qn, ple_gated, ple_nrm, ple_gate4, ple_hist;
 +    // Resident expert pool (only expert path; Q4RUN_POOL_MIB sizes it): LRU slots across all layers,
 +    // per-kind arrays [cap][kind expert bytes]. Key = layer*256+expert.
-+    vk::Buffer pool_g, pool_u, pool_dn, slotidx;  // slotidx: decode batched-down slot table (leg76)
++    vk::Buffer pool_g, pool_u, pool_dn, slotidx, yofftab, slotidx2, yofftab2, slotidx3;  // slotidx: decode batched-down slot table (leg76); yofftab: batched GU y-offsets (leg87); *2: hit-batch tables, separate so miss-batch host writes can't race GPU hit reads; *3: dn table (same-submission race with miss batch)
 +    size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
 +    std::list<uint32_t> pool_lru;  // front = MRU
 +    std::unordered_map<uint32_t, std::pair<uint32_t, std::list<uint32_t>::iterator>> pool_map;
@@ -15798,7 +15827,8 @@ index 0000000..5a156ee
 +    // IDX non-null -> segmented picks: group g reads expert IDX[g], X row g.
 +    void gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
 +                uint32_t n_in, uint32_t rows_per, uint32_t ntok, uint32_t estr, uint32_t xstride,
-+                size_t yoff = 0, size_t xoff = 0, const vk::Buffer* IDX = nullptr);
++                size_t yoff = 0, size_t xoff = 0, const vk::Buffer* IDX = nullptr,
++                const vk::Buffer* YOFF = nullptr);  // YOFF: per-group y row offsets (leg87, IQ2XXS/XS only)
 +    // Prefill [M] token-major buffers (allocated lazily, grown to fit).
 +    vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
 +    vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]
@@ -19370,10 +19400,10 @@ index 0000000..983de73
 +}
 diff --git a/engine/vulkan/tests/iq2xs_mv_test.cpp b/engine/vulkan/tests/iq2xs_mv_test.cpp
 new file mode 100644
-index 0000000..cef22a6
+index 0000000..d574b78
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xs_mv_test.cpp
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,307 @@
 +// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
 +// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
 +// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
@@ -19625,6 +19655,8 @@ index 0000000..cef22a6
 +        d.args.push_back(vk::Arg::V(0u));
 +        d.args.push_back(vk::Arg::V(r));
 +        d.args.push_back(vk::Arg::V(0u));  // use_idx
++        d.args.push_back(vk::Arg::B(bx));  // YOFF dummy (leg87)
++        d.args.push_back(vk::Arg::V(0u));  // use_yoff
 +        d.grid[0] = (r + 15) / 16;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
@@ -19667,6 +19699,8 @@ index 0000000..cef22a6
 +    d.args.push_back(vk::Arg::V(0u));
 +    d.args.push_back(vk::Arg::V(trows));
 +        d.args.push_back(vk::Arg::V(0u));  // use_idx
++        d.args.push_back(vk::Arg::B(bx));  // YOFF dummy (leg87)
++        d.args.push_back(vk::Arg::V(0u));  // use_yoff
 +    d.grid[0] = (trows + 15) / 16;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
@@ -19941,10 +19975,10 @@ index 0000000..1dde4d2
 +}
 diff --git a/engine/vulkan/tests/iq2xxs_mv_test.cpp b/engine/vulkan/tests/iq2xxs_mv_test.cpp
 new file mode 100644
-index 0000000..5abd2ed
+index 0000000..1aa30e8
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xxs_mv_test.cpp
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,240 @@
 +// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
 +// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
 +// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
@@ -20128,6 +20162,8 @@ index 0000000..5abd2ed
 +        d.args.push_back(vk::Arg::V(0u));
 +        d.args.push_back(vk::Arg::V(r));
 +        d.args.push_back(vk::Arg::V(0u));  // use_idx
++        d.args.push_back(vk::Arg::B(bx));  // YOFF dummy (leg87)
++        d.args.push_back(vk::Arg::V(0u));  // use_yoff
 +        d.grid[0] = (r + 15) / 16;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
@@ -20171,6 +20207,8 @@ index 0000000..5abd2ed
 +    d.args.push_back(vk::Arg::V(0u));
 +    d.args.push_back(vk::Arg::V(trows));
 +        d.args.push_back(vk::Arg::V(0u));  // use_idx
++        d.args.push_back(vk::Arg::B(bx));  // YOFF dummy (leg87)
++        d.args.push_back(vk::Arg::V(0u));  // use_yoff
 +    d.grid[0] = (ttrows + 15) / 16;
 +    d.tg[0] = 256;
 +    std::vector<vk::Dispatch> tape(100, d);
