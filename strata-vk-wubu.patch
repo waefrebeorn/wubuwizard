@@ -4960,7 +4960,7 @@ index 6707c27..7ffacdc 100644
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
 diff --git a/engine/vulkan/gen_iqgemm2.py b/engine/vulkan/gen_iqgemm2.py
 new file mode 100644
-index 0000000..19ac4eb
+index 0000000..2cb506c
 --- /dev/null
 +++ b/engine/vulkan/gen_iqgemm2.py
 @@ -0,0 +1,262 @@
@@ -5150,15 +5150,15 @@ index 0000000..19ac4eb
 +                    const uint j = h * 16u + jj;
 +                    const uint sub = j >> 3u, l = j & 7u;
 +                    const uint entry = (aux0 >> (sub * 8u)) & 0xFFu;
-+                    const uvec2 g = grid2[entry];
-+                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
++                    const uint gw = l < 4u ? gridLO[entry] : gridHI[entry];
++                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
 +                    const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
 +                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
 +                }'''
-+gen('iq2xxs', 'IQ2_XXS', 66, tab, 'uvec2 grid2[256];', 'shared uint kstab[32];',
-+    'if (t < 256u) grid2[t] = uvec2(IQ2XXS_GRID_LO[t], IQ2XXS_GRID_HI[t]);\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)
++gen('iq2xxs', 'IQ2_XXS', 66, tab, 'uint gridLO[256]; shared uint gridHI[256];', 'shared uint kstab[32];',
++    'if (t < 256u) { gridLO[t] = IQ2XXS_GRID_LO[t]; gridHI[t] = IQ2XXS_GRID_HI[t]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)
 +
 +# ---- IQ2_XS ----
 +tab = grab_tables('shaders/q4/iq2xs_mv.comp', ['IQ2XS_GRID_LO', 'IQ2XS_GRID_HI', 'KSIGNS'])
@@ -5174,14 +5174,14 @@ index 0000000..19ac4eb
 +                                 : (sub == 2u) ? (q23 & 0xFFFFu) : (q23 >> 16u);
 +                    const uint si = q >> 9u;
 +                    const uint signs = (kstab[si >> 2u] >> ((si & 3u) * 8u)) & 0xFFu;
-+                    const uvec2 g = grid2[q & 511u];
-+                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
++                    const uint gw = l < 4u ? gridLO[q & 511u] : gridHI[q & 511u];
++                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
 +                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
 +                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
 +                }'''
-+gen('iq2xs', 'IQ2_XS', 74, tab, 'uvec2 grid2[512];', 'shared uint kstab[32];',
-+    'for (uint i = t; i < 512u; i += 256u) grid2[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, True)
++gen('iq2xs', 'IQ2_XS', 74, tab, 'uint gridLO[512]; shared uint gridHI[512];', 'shared uint kstab[32];',
++    'for (uint i = t; i < 512u; i += 256u) { gridLO[i] = IQ2XS_GRID_LO[i]; gridHI[i] = IQ2XS_GRID_HI[i]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, True)
 +
 +# ---- IQ2_S ----
 +tab = grab_tables('shaders/q4/iq2s_mv.comp', ['IQ2S_GRID_LO', 'IQ2S_GRID_HI'])
@@ -5196,14 +5196,14 @@ index 0000000..19ac4eb
 +                    const uint sub = j >> 3u, l = j & 7u;
 +                    const uint gidx = ((qs4 >> (sub * 8u)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
 +                    const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
-+                    const uvec2 g = grid2[gidx];
-+                    const uint byte = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
++                    const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
++                    const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
 +                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
 +                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
 +                }'''
-+gen('iq2s', 'IQ2_S', 82, tab, 'uvec2 grid2[1024];', '',
-+    'for (uint i = t; i < 1024u; i += 256u) grid2[i] = uvec2(IQ2S_GRID_LO[i], IQ2S_GRID_HI[i]);', deq, 'fused')
++gen('iq2s', 'IQ2_S', 82, tab, 'uint gridLO[1024]; shared uint gridHI[1024];', '',
++    'for (uint i = t; i < 1024u; i += 256u) { gridLO[i] = IQ2S_GRID_LO[i]; gridHI[i] = IQ2S_GRID_HI[i]; }', deq, 'fused')
 +
 +# ---- IQ3_XXS ----
 +tab = grab_tables('shaders/q4/iq3xxs_mv.comp', ['IQ3XXS_GRID', 'KSIGNS'])
@@ -9629,7 +9629,7 @@ index 0000000..59bdce4
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.comp b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 new file mode 100644
-index 0000000..f393918
+index 0000000..cb94947
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 @@ -0,0 +1,641 @@
@@ -10168,7 +10168,7 @@ index 0000000..f393918
 +        0x2b2b2b2bu,0x2b2b2b2bu,0x2b2b2b2bu,0x2b2b2b2bu
 +);
 +
-+shared uvec2 grid2[1024];
++shared uint gridLO[1024]; shared uint gridHI[1024];
 +
 +shared float dg[2][128];
 +shared int32_t tmps[4096];
@@ -10202,7 +10202,7 @@ index 0000000..f393918
 +    const uint gxmax = (pc.N + 127u) >> 7u;
 +    const uint wgid = gl_WorkGroupID.z * gxmax + gl_WorkGroupID.x;
 +    const uint wbase = grp_e * pc.N * nb * 82u;
-+    for (uint i = t; i < 1024u; i += 256u) grid2[i] = uvec2(IQ2S_GRID_LO[i], IQ2S_GRID_HI[i]);
++    for (uint i = t; i < 1024u; i += 256u) { gridLO[i] = IQ2S_GRID_LO[i]; gridHI[i] = IQ2S_GRID_HI[i]; }
 +    barrier();
 +    float accr[8];
 +    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
@@ -10228,8 +10228,8 @@ index 0000000..f393918
 +                    const uint sub = j >> 3u, l = j & 7u;
 +                    const uint gidx = ((qs4 >> (sub * 8u)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
 +                    const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
-+                    const uvec2 g = grid2[gidx];
-+                    const uint byte = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
++                    const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
++                    const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
 +                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
 +                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
@@ -10276,7 +10276,7 @@ index 0000000..f393918
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.spv b/engine/vulkan/shaders/q4/iq2s_gemm.spv
 new file mode 100644
-index 0000000..ad2f8ce
+index 0000000..d977c6b
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
@@ -10905,7 +10905,7 @@ index 0000000..4f6272e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.comp b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
 new file mode 100644
-index 0000000..cd17edf
+index 0000000..99f2f38
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
 @@ -0,0 +1,409 @@
@@ -11198,7 +11198,7 @@ index 0000000..cd17edf
 +        0xf37271f0u,0x77f6f574u,0x7bfaf978u,0xff7e7dfcu
 +);
 +
-+shared uvec2 grid2[512];
++shared uint gridLO[512]; shared uint gridHI[512];
 +shared uint kstab[32];
 +shared float dg[2][128];
 +shared int32_t tmps[2048];
@@ -11232,7 +11232,7 @@ index 0000000..cd17edf
 +    const uint gxmax = (pc.N + 127u) >> 7u;
 +    const uint wgid = gl_WorkGroupID.z * gxmax + gl_WorkGroupID.x;
 +    const uint wbase = grp_e * pc.N * nb * 74u;
-+    for (uint i = t; i < 512u; i += 256u) grid2[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);
++    for (uint i = t; i < 512u; i += 256u) { gridLO[i] = IQ2XS_GRID_LO[i]; gridHI[i] = IQ2XS_GRID_HI[i]; }
 +    if (t < 32u) kstab[t] = KSIGNS[t];
 +    barrier();
 +    float accr[8];
@@ -11260,8 +11260,8 @@ index 0000000..cd17edf
 +                                 : (sub == 2u) ? (q23 & 0xFFFFu) : (q23 >> 16u);
 +                    const uint si = q >> 9u;
 +                    const uint signs = (kstab[si >> 2u] >> ((si & 3u) * 8u)) & 0xFFu;
-+                    const uvec2 g = grid2[q & 511u];
-+                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
++                    const uint gw = l < 4u ? gridLO[q & 511u] : gridHI[q & 511u];
++                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
 +                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
 +                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
@@ -11320,7 +11320,7 @@ index 0000000..cd17edf
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.spv b/engine/vulkan/shaders/q4/iq2xs_gemm.spv
 new file mode 100644
-index 0000000..526ec97
+index 0000000..0e9ff09
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.comp b/engine/vulkan/shaders/q4/iq2xs_mv.comp
 new file mode 100644
@@ -11704,7 +11704,7 @@ index 0000000..c989a5c
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.comp b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 new file mode 100644
-index 0000000..9af7776
+index 0000000..f01e9a6
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 @@ -0,0 +1,257 @@
@@ -11869,7 +11869,7 @@ index 0000000..9af7776
 +        0xf37271f0u,0x77f6f574u,0x7bfaf978u,0xff7e7dfcu
 +);
 +
-+shared uvec2 grid2[256];
++shared uint gridLO[256]; shared uint gridHI[256];
 +shared uint kstab[32];
 +shared float dg[128];
 +shared int32_t tmps[2048];
@@ -11903,7 +11903,7 @@ index 0000000..9af7776
 +    const uint gxmax = (pc.N + 127u) >> 7u;
 +    const uint wgid = gl_WorkGroupID.z * gxmax + gl_WorkGroupID.x;
 +    const uint wbase = grp_e * pc.N * nb * 66u;
-+    if (t < 256u) grid2[t] = uvec2(IQ2XXS_GRID_LO[t], IQ2XXS_GRID_HI[t]);
++    if (t < 256u) { gridLO[t] = IQ2XXS_GRID_LO[t]; gridHI[t] = IQ2XXS_GRID_HI[t]; }
 +    if (t < 32u) kstab[t] = KSIGNS[t];
 +    barrier();
 +    float accr[8];
@@ -11927,8 +11927,8 @@ index 0000000..9af7776
 +                    const uint j = h * 16u + jj;
 +                    const uint sub = j >> 3u, l = j & 7u;
 +                    const uint entry = (aux0 >> (sub * 8u)) & 0xFFu;
-+                    const uvec2 g = grid2[entry];
-+                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
++                    const uint gw = l < 4u ? gridLO[entry] : gridHI[entry];
++                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
 +                    const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
 +                    const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
 +                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
@@ -11967,7 +11967,7 @@ index 0000000..9af7776
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.spv b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv
 new file mode 100644
-index 0000000..9c918a5
+index 0000000..ba9232a
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.comp b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
 new file mode 100644
