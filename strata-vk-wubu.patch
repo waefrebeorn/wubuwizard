@@ -4890,13 +4890,23 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..64c8932 100644
+index 6707c27..878662b 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,48 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,58 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
++add_executable(iq2xxs_mv_b_test tests/iq2xxs_mv_b_test.cpp)
++target_link_libraries(iq2xxs_mv_b_test vk_rt)
++add_executable(q4k_mv_warp3_test tests/q4k_mv_warp3_test.cpp)
++target_link_libraries(q4k_mv_warp3_test vk_rt)
++add_executable(q4k_mv_warp2_test tests/q4k_mv_warp2_test.cpp)
++target_link_libraries(q4k_mv_warp2_test vk_rt)
++add_executable(q4k_mv_warp_test tests/q4k_mv_warp_test.cpp)
++target_link_libraries(q4k_mv_warp_test vk_rt)
++add_executable(q4k_mv_coop_test tests/q4k_mv_coop_test.cpp)
++target_link_libraries(q4k_mv_coop_test vk_rt)
 +add_executable(q4k_mv_test tests/q4k_mv_test.cpp)
 +target_link_libraries(q4k_mv_test PRIVATE vk_rt)
 +add_executable(q4k_mv_dp4a_test tests/q4k_mv_dp4a_test.cpp)
@@ -10131,6 +10141,231 @@ diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.spv b/engine/vulkan/shaders/q4/i
 new file mode 100644
 index 0000000..bfe3983
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv.spv differ
+diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv_b.comp b/engine/vulkan/shaders/q4/iq2xxs_mv_b.comp
+new file mode 100644
+index 0000000..dc471d8
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/iq2xxs_mv_b.comp
+@@ -0,0 +1,215 @@
++// iq2xxs_mv_b.comp (batched: 8 experts one dispatch) - IQ2_XXS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
++// One thread per output row. Block = 66 bytes / 256 elems: d(fp16) + qs[32]u16.
++// Per 32-group (ib32): aux0 = qs words 4*ib32..+1 (grid index bytes aux8[l]),
++// aux1 = next 2 words: 7-bit sign-pattern indices at bits 7*l, scale aux1>>28.
++// db = d*(0.5+(aux1>>28))*0.25; value = db*grid[aux8[l]][j] signed by ksigns bit j.
++// Tables generated mechanically from wubuwizard gguf_reader.c (iq2xxs_grid) and
++// dequant_iq2_xxs.c (ksigns_iq2xs) - see GAP 2026-12-11 leg3. Grid stored as
++// uint64 magnitudes (8 bytes LE per entry); ksigns packed LE bytes per uint32.
++#version 450
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
++layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
++
++layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint nexp; } pc;
++
++const uint IQ2XXS_GRID_LO[256] = uint[256](
++        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
++        0x08082b2bu,0x08190819u,0x08191908u,0x082b0808u,
++        0x082b082bu,0x082b2b08u,0x082b2b2bu,0x19080819u,
++        0x19081908u,0x19190808u,0x19192b08u,0x192b0819u,
++        0x192b1908u,0x2b080808u,0x2b08082bu,0x2b082b2bu,
++        0x2b2b082bu,0x08080819u,0x08081908u,0x08190808u,
++        0x08191919u,0x19080808u,0x2b081908u,0x2b192b08u,
++        0x08080808u,0x0808082bu,0x082b082bu,0x2b08082bu,
++        0x08080819u,0x08081908u,0x08190808u,0x082b0819u,
++        0x082b1908u,0x19080808u,0x1908082bu,0x19082b08u,
++        0x192b0808u,0x2b080819u,0x2b081908u,0x2b190808u,
++        0x2b2b1908u,0x08080808u,0x0808082bu,0x08082b08u,
++        0x082b0808u,0x1908192bu,0x192b2b19u,0x2b080808u,
++        0x2b190819u,0x08082b19u,0x08190808u,0x19080808u,
++        0x2b081908u,0x2b2b1908u,0x08080808u,0x08081919u,
++        0x08082b08u,0x08191908u,0x082b2b08u,0x19080819u,
++        0x19081908u,0x19190808u,0x1919082bu,0x2b082b08u,
++        0x08081908u,0x19080808u,0x0808082bu,0x08191908u,
++        0x08080819u,0x08081908u,0x08190808u,0x082b0819u,
++        0x19080808u,0x192b0808u,0x2b081908u,0x2b190808u,
++        0x2b191919u,0x08080808u,0x08082b08u,0x082b0808u,
++        0x19190808u,0x19192b2bu,0x2b080808u,0x082b1908u,
++        0x19081919u,0x08080808u,0x08082b08u,0x082b0808u,
++        0x082b1919u,0x19082b19u,0x2b080808u,0x08192b08u,
++        0x192b082bu,0x08080808u,0x0819192bu,0x08080819u,
++        0x08081908u,0x08190808u,0x19080808u,0x2b080819u,
++        0x08080808u,0x08081919u,0x2b2b0808u,0x19190819u,
++        0x08080808u,0x0808082bu,0x08082b2bu,0x19081908u,
++        0x192b0819u,0x2b080808u,0x2b08082bu,0x082b2b19u,
++        0x19082b08u,0x08080808u,0x0808082bu,0x08080819u,
++        0x08081908u,0x08190808u,0x19080808u,0x1919192bu,
++        0x08080808u,0x19080819u,0x192b1908u,0x2b190808u,
++        0x08082b08u,0x082b0808u,0x2b191908u,0x19081908u,
++        0x08080819u,0x08081908u,0x08190808u,0x08192b08u,
++        0x082b0819u,0x082b1908u,0x19080808u,0x19082b08u,
++        0x1919192bu,0x192b0808u,0x2b080819u,0x2b081908u,
++        0x2b190808u,0x08080808u,0x082b0808u,0x192b0819u,
++        0x2b080808u,0x2b081919u,0x08080819u,0x08190808u,
++        0x19082b08u,0x1919192bu,0x192b2b08u,0x08080808u,
++        0x08082b08u,0x082b0808u,0x2b080808u,0x2b192b19u,
++        0x0819082bu,0x082b1908u,0x08080808u,0x08080819u,
++        0x08081908u,0x08190808u,0x19080808u,0x19081919u,
++        0x08080808u,0x19192b08u,0x192b0819u,0x2b08082bu,
++        0x19081919u,0x2b190808u,0x08080808u,0x08082b08u,
++        0x08190819u,0x08192b19u,0x082b0808u,0x2b080808u,
++        0x2b082b08u,0x08081908u,0x1908082bu,0x2b2b1908u,
++        0x2b190819u,0x2b190808u,0x2b19082bu,0x08082b2bu,
++        0x08080819u,0x19191908u,0x08080808u,0x08190819u,
++        0x08192b19u,0x192b1908u,0x19080808u,0x08082b08u,
++        0x08081908u,0x08190808u,0x19080808u,0x192b2b08u,
++        0x08080808u,0x19191919u,0x08192b08u,0x192b0808u,
++        0x08080808u,0x08081919u,0x08190808u,0x0819082bu,
++        0x2b081908u,0x1908082bu,0x08080808u,0x0808082bu,
++        0x08082b2bu,0x19080819u,0x2b08082bu,0x08081908u,
++        0x08192b08u,0x19080808u,0x08190819u,0x08080819u,
++        0x08081908u,0x08190808u,0x08191919u,0x19080808u,
++        0x192b0808u,0x08080808u,0x1908192bu,0x2b191908u,
++        0x08082b19u,0x19080808u,0x192b0808u,0x0808082bu,
++        0x08081908u,0x08190819u,0x08081908u,0x08190808u,
++        0x082b1908u,0x19080808u,0x2b2b0819u,0x0819192bu,
++        0x2b080808u,0x19081919u,0x08080808u,0x082b082bu,
++        0x19081908u,0x19190819u,0x2b080819u,0x082b0808u,
++        0x0808082bu,0x19190808u,0x2b081919u,0x08082b19u,
++        0x08080808u,0x08192b08u,0x19190808u,0x08081908u
++);
++const uint IQ2XXS_GRID_HI[256] = uint[256](
++        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
++        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
++        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
++        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
++        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
++        0x08080808u,0x08080819u,0x08080819u,0x08080819u,
++        0x08080819u,0x08080819u,0x08080819u,0x08080819u,
++        0x0808082bu,0x0808082bu,0x0808082bu,0x0808082bu,
++        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
++        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
++        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
++        0x08081908u,0x08081919u,0x08081919u,0x08081919u,
++        0x08081919u,0x08081919u,0x08081919u,0x08081919u,
++        0x08081919u,0x0808192bu,0x0808192bu,0x0808192bu,
++        0x0808192bu,0x0808192bu,0x08082b08u,0x08082b08u,
++        0x08082b08u,0x08082b08u,0x08082b08u,0x08082b08u,
++        0x08082b08u,0x08082b08u,0x08082b08u,0x08082b08u,
++        0x08082b19u,0x08082b19u,0x08082b2bu,0x08082b2bu,
++        0x08190808u,0x08190808u,0x08190808u,0x08190808u,
++        0x08190808u,0x08190808u,0x08190808u,0x08190808u,
++        0x08190808u,0x08190819u,0x08190819u,0x08190819u,
++        0x08190819u,0x08190819u,0x08190819u,0x0819082bu,
++        0x0819082bu,0x08191908u,0x08191908u,0x08191908u,
++        0x08191908u,0x08191908u,0x08191908u,0x08191919u,
++        0x08191919u,0x0819192bu,0x0819192bu,0x08192b08u,
++        0x08192b08u,0x08192b08u,0x08192b08u,0x08192b08u,
++        0x08192b19u,0x08192b19u,0x08192b19u,0x08192b2bu,
++        0x082b0808u,0x082b0808u,0x082b0808u,0x082b0808u,
++        0x082b0808u,0x082b0808u,0x082b0808u,0x082b0819u,
++        0x082b0819u,0x082b082bu,0x082b082bu,0x082b1908u,
++        0x082b1908u,0x082b1908u,0x082b1908u,0x082b1908u,
++        0x082b1919u,0x082b1919u,0x082b1919u,0x082b192bu,
++        0x082b2b08u,0x082b2b08u,0x082b2b08u,0x082b2b2bu,
++        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
++        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
++        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
++        0x19080808u,0x19080819u,0x19080819u,0x19080819u,
++        0x19080819u,0x19080819u,0x1908082bu,0x1908082bu,
++        0x1908082bu,0x1908082bu,0x1908082bu,0x19081908u,
++        0x19081908u,0x19081908u,0x19081908u,0x19081908u,
++        0x19081919u,0x19081919u,0x1908192bu,0x19082b08u,
++        0x19082b08u,0x19082b08u,0x19082b08u,0x19082b08u,
++        0x19082b19u,0x19082b19u,0x19082b19u,0x19082b19u,
++        0x19082b2bu,0x19082b2bu,0x19190808u,0x19190808u,
++        0x19190808u,0x19190808u,0x19190808u,0x19190808u,
++        0x19190808u,0x19190819u,0x19190819u,0x19190819u,
++        0x1919082bu,0x19191908u,0x19191908u,0x19191919u,
++        0x1919192bu,0x1919192bu,0x19192b08u,0x19192b08u,
++        0x19192b08u,0x19192b08u,0x19192b19u,0x19192b2bu,
++        0x192b0808u,0x192b0808u,0x192b0808u,0x192b0808u,
++        0x192b0819u,0x192b0819u,0x192b082bu,0x192b082bu,
++        0x192b1908u,0x192b1908u,0x192b1919u,0x192b1919u,
++        0x192b1919u,0x192b2b08u,0x2b080808u,0x2b080808u,
++        0x2b080808u,0x2b080808u,0x2b080808u,0x2b080819u,
++        0x2b080819u,0x2b080819u,0x2b08082bu,0x2b081908u,
++        0x2b081908u,0x2b081908u,0x2b081908u,0x2b081908u,
++        0x2b081908u,0x2b081919u,0x2b081919u,0x2b081919u,
++        0x2b08192bu,0x2b08192bu,0x2b08192bu,0x2b082b08u,
++        0x2b082b19u,0x2b082b2bu,0x2b190808u,0x2b190808u,
++        0x2b190808u,0x2b190808u,0x2b190808u,0x2b190819u,
++        0x2b190819u,0x2b19082bu,0x2b191908u,0x2b191908u,
++        0x2b191908u,0x2b191919u,0x2b192b08u,0x2b192b19u,
++        0x2b2b0808u,0x2b2b0808u,0x2b2b0808u,0x2b2b0819u,
++        0x2b2b082bu,0x2b2b1908u,0x2b2b2b08u,0x2b2b2b19u
++);
++const uint KSIGNS[32] = uint[32](
++        0x03828100u,0x87060584u,0x8b0a0988u,0x0f8e8d0cu,
++        0x93121190u,0x17969514u,0x1b9a9918u,0x9f1e1d9cu,
++        0xa32221a0u,0x27a6a524u,0x2baaa928u,0xaf2e2dacu,
++        0x33b2b130u,0xb73635b4u,0xbb3a39b8u,0x3fbebd3cu,
++        0xc34241c0u,0x47c6c544u,0x4bcac948u,0xcf4e4dccu,
++        0x53d2d150u,0xd75655d4u,0xdb5a59d8u,0x5fdedd5cu,
++        0x63e2e160u,0xe76665e4u,0xeb6a69e8u,0x6feeed6cu,
++        0xf37271f0u,0x77f6f574u,0x7bfaf978u,0xff7e7dfcu
++);
++uint byte_at(uint idx) {
++    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
++}
++
++float half_at(uint byte_idx) {
++    uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
++    return unpackHalf2x16(word).x;
++}
++
++uint grid_byte(uint entry, uint j) {
++    uint word = j < 4u ? IQ2XXS_GRID_LO[entry] : IQ2XXS_GRID_HI[entry];
++    return (word >> ((j & 3u) * 8u)) & 0xFFu;
++}
++
++uint get32(uint byteoff) {
++    const uint wi = byteoff >> 2u;
++    const uint sh = (byteoff & 3u) * 8u;
++    if (sh == 0u) return w[wi];
++    return (w[wi] >> sh) | (w[wi + 1u] << (32u - sh));
++}
++
++void main() {
++    const uint gid = gl_GlobalInvocationID.x;
++    if (gid >= pc.rows * pc.nexp) return;
++    const uint s = gid / pc.rows;
++    const uint row = gid % pc.rows;
++    const uint xoff = s * pc.xstride;
++    const uint nb = pc.n_in / 256u;
++    const uint base = row * nb * 66u + s * pc.estr;
++    float acc = 0.0;
++    for (uint b = 0u; b < nb; ++b) {
++        const uint blk = base + b * 66u;
++        const float d = half_at(blk);
++        for (uint ib = 0u; ib < 8u; ++ib) {
++            const uint qoff = blk + 2u + ib * 8u;
++            // aux0: bytes 0..3 = grid indices aux8[0..3]; aux1: bytes 4..7
++            // (packed funnel reads: 2 word loads per group, not 8 byte loads)
++            const uint aux0 = get32(qoff);
++            const uint aux1 = get32(qoff + 4u);
++            const float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
++            for (uint l = 0u; l < 4u; ++l) {
++                const uint spk = (aux1 >> (7u * l)) & 0x7Fu;
++                const uint signs = (KSIGNS[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
++                const uint xbase = b * 256u + ib * 32u + l * 8u;
++                for (uint j = 0u; j < 8u; ++j) {
++                    float v = db * float(grid_byte((aux0 >> (l * 8u)) & 0xFFu, j));
++                    if ((signs & (1u << j)) != 0u) v = -v;
++                    acc += v * x[xoff + xbase + j];
++                }
++            }
++        }
++    }
++    y[gid] = acc;
++}
+diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv_b.spv b/engine/vulkan/shaders/q4/iq2xxs_mv_b.spv
+new file mode 100644
+index 0000000..4e579e4
+Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv_b.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.comp b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
 new file mode 100644
 index 0000000..e3de5b1
@@ -10700,6 +10935,97 @@ diff --git a/engine/vulkan/shaders/q4/q4k_mv.spv b/engine/vulkan/shaders/q4/q4k_
 new file mode 100644
 index 0000000..296a0db
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
+diff --git a/engine/vulkan/shaders/q4/q4k_mv_coop.comp b/engine/vulkan/shaders/q4/q4k_mv_coop.comp
+new file mode 100644
+index 0000000..ef2b9b7
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/q4k_mv_coop.comp
+@@ -0,0 +1,81 @@
++// q4k_mv_coop.comp - Q4_K matvec v3: one workgroup (128 threads) per row.
++// Per block: scales/d/dmin loaded cooperatively into shared ONCE (the v2
++// failure was re-reading them per thread); qs nibbles read coalesced from
++// global (warp lanes -> consecutive bytes); x coalesced likewise.
++// Thread t: group g=t>>5 (4 groups of 64), lane=t&31 owns elems
++// (g*64+lane) and (g*64+32+lane) of each block.
++// Grid (rows,1,1), local 128. Push {n_in, rows}. Semantics = q4k_mv.comp.
++#version 450
++
++layout(local_size_x = 128) in;
++
++layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
++layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
++
++layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++
++shared uint sc[12];
++shared float shd, shm;
++shared float red[128];
++
++void scale_min(uint j, out uint d, out uint m) {
++    if (j < 4u) {
++        d = sc[j] & 63u;
++        m = sc[j + 4u] & 63u;
++    } else {
++        d = (sc[j + 4u] & 0xFu) | ((sc[j - 4u] >> 6u) << 4u);
++        m = (sc[j + 4u] >> 4u) | ((sc[j] >> 6u) << 4u);
++    }
++}
++
++void main() {
++    const uint row = gl_WorkGroupID.x;
++    const uint t = gl_LocalInvocationID.x;
++    if (row >= pc.rows) return;
++    const uint nb = pc.n_in / 256u;
++    const uint row_bytes = nb * 144u;
++    const uint base = row * row_bytes;
++    const uint g = t >> 5u;        // 0..3
++    const uint lane = t & 31u;
++    float acc = 0.0;
++    for (uint b = 0u; b < nb; ++b) {
++        const uint blk = base + b * 144u;
++        if (t < 12u) {
++            const uint bi = blk + 4u + t;
++            sc[t] = (w[bi >> 2u] >> ((bi & 3u) * 8u)) & 0xFFu;
++        }
++        if (t == 0u) {
++            const uint w0 = w[blk >> 2u];
++            shd = unpackHalf2x16(w0 & 0xFFFFu).x;
++            shm = unpackHalf2x16((w0 >> 16u) & 0xFFFFu).x;
++        }
++        barrier();
++        uint s1, m1, s2, m2;
++        scale_min(2u * g, s1, m1);
++        scale_min(2u * g + 1u, s2, m2);
++        const float d1 = shd * float(s1), m1v = shm * float(m1);
++        const float d2 = shd * float(s2), m2v = shm * float(m2);
++        const uint bq = blk + 16u + g * 32u + lane;   // qs byte for this lane
++        const uint byte = (w[bq >> 2u] >> ((bq & 3u) * 8u)) & 0xFFu;
++        const uint xb = b * 256u + g * 64u + lane;
++        acc += (d1 * float(byte & 0xFu) - m1v) * x[xb];
++        acc += (d2 * float(byte >> 4u) - m2v) * x[xb + 32u];
++        barrier();  // protect sc/DHW reuse next block
++    }
++    red[t] = acc;
++    barrier();
++    if (t < 64u) red[t] += red[t + 64u];
++    barrier();
++    if (t < 32u) red[t] += red[t + 32u];
++    barrier();
++    if (t < 16u) red[t] += red[t + 16u];
++    barrier();
++    if (t < 8u) red[t] += red[t + 8u];
++    barrier();
++    if (t < 4u) red[t] += red[t + 4u];
++    barrier();
++    if (t < 2u) red[t] += red[t + 2u];
++    barrier();
++    if (t == 0u) y[row] = red[0] + red[1];
++}
+diff --git a/engine/vulkan/shaders/q4/q4k_mv_coop.spv b/engine/vulkan/shaders/q4/q4k_mv_coop.spv
+new file mode 100644
+index 0000000..d98c201
+Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv_coop.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_mv_dp4a.comp b/engine/vulkan/shaders/q4/q4k_mv_dp4a.comp
 new file mode 100644
 index 0000000..dd5c29b
@@ -10795,6 +11121,318 @@ diff --git a/engine/vulkan/shaders/q4/q4k_mv_dp4a.spv b/engine/vulkan/shaders/q4
 new file mode 100644
 index 0000000..d0210f7
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv_dp4a.spv differ
+diff --git a/engine/vulkan/shaders/q4/q4k_mv_warp.comp b/engine/vulkan/shaders/q4/q4k_mv_warp.comp
+new file mode 100644
+index 0000000..267d0fc
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/q4k_mv_warp.comp
+@@ -0,0 +1,99 @@
++// q4k_mv_warp.comp - Q4_K matvec v4: warp (32 lanes) per output row,
++// workgroup 256 = 8 rows. No barriers in the block loop.
++// Per block each lane: loads header words 0..3 ONCE (broadcast/uniform),
++// caches the 12 scale bytes in registers, then per 64-group loads ONE qs
++// byte (warp lanes read 32 consecutive bytes = coalesced) and uses both
++// nibbles for elems (lane) and (32+lane) of the group. x reads coalesced.
++// Warp reduction via shared at the end only.
++// Grid (ceil(rows/8),1,1), local 256. Push {n_in, rows}. Semantics = q4k_mv.comp.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
++layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
++
++layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++
++shared float red[256];
++
++void scale_min(uint j, uint sc0, uint sc1, uint sc2, uint sc3, uint sc4, uint sc5,
++               uint sc6, uint sc7, uint sc8, uint sc9, uint sc10, uint sc11,
++               out uint d, out uint m) {
++    uint qq0 = sc0, qq1 = sc1, qq2 = sc2, qq3 = sc3, qq4 = sc4, qq5 = sc5;
++    uint qq6 = sc6, qq7 = sc7, qq8 = sc8, qq9 = sc9, qq10 = sc10, qq11 = sc11;
++    if (j < 4u) {
++        d = j == 0u ? qq0 : j == 1u ? qq1 : j == 2u ? qq2 : qq3;
++        d &= 63u;
++        m = j == 0u ? qq4 : j == 1u ? qq5 : j == 2u ? qq6 : qq7;
++        m &= 63u;
++    } else if (j == 4u) {
++        d = (qq8 & 0xFu) | ((qq0 >> 6u) << 4u);
++        m = (qq8 >> 4u) | ((qq4 >> 6u) << 4u);
++    } else if (j == 5u) {
++        d = (qq9 & 0xFu) | ((qq1 >> 6u) << 4u);
++        m = (qq9 >> 4u) | ((qq5 >> 6u) << 4u);
++    } else if (j == 6u) {
++        d = (qq10 & 0xFu) | ((qq2 >> 6u) << 4u);
++        m = (qq10 >> 4u) | ((qq6 >> 6u) << 4u);
++    } else {
++        d = (qq11 & 0xFu) | ((qq3 >> 6u) << 4u);
++        m = (qq11 >> 4u) | ((qq7 >> 6u) << 4u);
++    }
++}
++
++void main() {
++    const uint t = gl_LocalInvocationID.x;       // 0..255
++    const uint warp = t >> 5u;                    // 0..7 rows per WG
++    const uint lane = t & 31u;
++    const uint row = gl_WorkGroupID.x * 8u + warp;
++    const bool live = row < pc.rows;
++    const uint nb = pc.n_in / 256u;
++    const uint row_bytes = nb * 144u;
++    const uint base = live ? row * row_bytes : 0u;
++    float acc = 0.0;
++    if (live) {
++        for (uint b = 0u; b < nb; ++b) {
++            const uint blk = base + b * 144u;
++            const uint hw0 = w[blk >> 2u];
++            const uint hw1 = w[(blk >> 2u) + 1u];
++            const uint hw2 = w[(blk >> 2u) + 2u];
++            const uint hw3 = w[(blk >> 2u) + 3u];
++            const float d = unpackHalf2x16(hw0 & 0xFFFFu).x;
++            const float dmin = unpackHalf2x16((hw0 >> 16u) & 0xFFFFu).x;
++            const uint s0 = (hw1 >> 0u) & 0xFFu, s1 = (hw1 >> 8u) & 0xFFu;
++            const uint s2 = (hw1 >> 16u) & 0xFFu, s3 = (hw1 >> 24u) & 0xFFu;
++            const uint s4 = (hw2 >> 0u) & 0xFFu, s5 = (hw2 >> 8u) & 0xFFu;
++            const uint s6 = (hw2 >> 16u) & 0xFFu, s7 = (hw2 >> 24u) & 0xFFu;
++            const uint s8 = (hw3 >> 0u) & 0xFFu, s9 = (hw3 >> 8u) & 0xFFu;
++            const uint s10 = (hw3 >> 16u) & 0xFFu, s11 = (hw3 >> 24u) & 0xFFu;
++            uint is = 0u;
++            for (uint g = 0u; g < 4u; ++g) {
++                uint u1, v1, u2, v2;
++                scale_min(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u1, v1);
++                scale_min(is + 1u, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u2, v2);
++                const float d1 = d * float(u1), m1v = dmin * float(v1);
++                const float d2 = d * float(u2), m2v = dmin * float(v2);
++                const uint bq = blk + 16u + g * 32u + lane;
++                const uint byte = (w[bq >> 2u] >> ((bq & 3u) * 8u)) & 0xFFu;
++                const uint xb = b * 256u + g * 64u + lane;
++                acc += (d1 * float(byte & 0xFu) - m1v) * x[xb];
++                acc += (d2 * float(byte >> 4u) - m2v) * x[xb + 32u];
++                is += 2u;
++            }
++        }
++    }
++    red[t] = acc;
++    barrier();
++    // reduce within each warp (8 groups of 32 in shared)
++    if (lane < 16u) red[t] += red[t + 16u];
++    barrier();
++    if (lane < 8u) red[t] += red[t + 8u];
++    barrier();
++    if (lane < 4u) red[t] += red[t + 4u];
++    barrier();
++    if (lane < 2u) red[t] += red[t + 2u];
++    barrier();
++    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
++}
+diff --git a/engine/vulkan/shaders/q4/q4k_mv_warp.spv b/engine/vulkan/shaders/q4/q4k_mv_warp.spv
+new file mode 100644
+index 0000000..502df93
+Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv_warp.spv differ
+diff --git a/engine/vulkan/shaders/q4/q4k_mv_warp2.comp b/engine/vulkan/shaders/q4/q4k_mv_warp2.comp
+new file mode 100644
+index 0000000..64fecc6
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/q4k_mv_warp2.comp
+@@ -0,0 +1,86 @@
++// q4k_mv_warp2.comp - Q4_K matvec v5: warp-per-row (8 rows/WG256) +
++// uint4 header load (block is 16B-aligned: 144B blocks, row_bytes mult of 16)
++// + x staged in shared per 2048-elem tile (8 blocks), barrier per tile.
++// Grid (ceil(rows/8),1,1), local 256. Push {n_in, rows}. Semantics = q4k_mv.comp.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
++layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
++
++layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++
++shared float xs[2048];
++shared float red[256];
++
++void main() {
++    const uint t = gl_LocalInvocationID.x;
++    const uint warp = t >> 5u;
++    const uint lane = t & 31u;
++    const uint row = gl_WorkGroupID.x * 8u + warp;
++    const bool live = row < pc.rows;
++    const uint nb = pc.n_in / 256u;
++    const uint row_bytes = nb * 144u;
++    const uint base = live ? row * row_bytes : 0u;
++    float acc = 0.0;
++    const uint ntiles = (nb + 7u) / 8u;
++    for (uint tile = 0u; tile < ntiles; ++tile) {
++        const uint te = min(2048u, pc.n_in - tile * 2048u);
++        const uint tb = te / 256u;
++        // stage x[tile*2048 .. tile*2048+te)
++        for (uint i = t; i < te; i += 256u) xs[i] = x[tile * 2048u + i];
++        barrier();
++        if (live) {
++            for (uint bb = 0u; bb < tb; ++bb) {
++                const uint b = tile * 8u + bb;
++                const uint blk = base + b * 144u;
++                const uvec4 hw = w4[blk >> 4u];  // bytes 0..15 (d,dmin,scales[12])
++                const float d = unpackHalf2x16(hw.x & 0xFFFFu).x;
++                const float dmin = unpackHalf2x16((hw.x >> 16u) & 0xFFFFu).x;
++                uint sc[12];
++                sc[0] = (hw.y >> 0u) & 0xFFu; sc[1] = (hw.y >> 8u) & 0xFFu;
++                sc[2] = (hw.y >> 16u) & 0xFFu; sc[3] = (hw.y >> 24u) & 0xFFu;
++                sc[4] = (hw.z >> 0u) & 0xFFu; sc[5] = (hw.z >> 8u) & 0xFFu;
++                sc[6] = (hw.z >> 16u) & 0xFFu; sc[7] = (hw.z >> 24u) & 0xFFu;
++                sc[8] = (hw.w >> 0u) & 0xFFu; sc[9] = (hw.w >> 8u) & 0xFFu;
++                sc[10] = (hw.w >> 16u) & 0xFFu; sc[11] = (hw.w >> 24u) & 0xFFu;
++                const uint wbase = blk >> 2u;
++                for (uint g = 0u; g < 4u; ++g) {
++                    const uint j = 2u * g;
++                    uint s1, m1, s2, m2;
++                    if (j < 4u) { s1 = sc[j] & 63u; m1 = sc[j + 4u] & 63u; }
++                    else {
++                        s1 = (sc[j + 4u] & 0xFu) | ((sc[j - 4u] >> 6u) << 4u);
++                        m1 = (sc[j + 4u] >> 4u) | ((sc[j] >> 6u) << 4u);
++                    }
++                    if (j + 1u < 4u) { s2 = sc[j + 1u] & 63u; m2 = sc[j + 5u] & 63u; }
++                    else {
++                        s2 = (sc[j + 5u] & 0xFu) | ((sc[j - 3u] >> 6u) << 4u);
++                        m2 = (sc[j + 5u] >> 4u) | ((sc[j + 1u] >> 6u) << 4u);
++                    }
++                    const float d1 = d * float(s1), m1v = dmin * float(m1);
++                    const float d2 = d * float(s2), m2v = dmin * float(m2);
++                    const uint bq = blk + 16u + g * 32u + lane;
++                    const uint byte = (w4[bq >> 4u][(bq >> 2u) & 3u] >> ((bq & 3u) * 8u)) & 0xFFu;
++                    const uint xb = bb * 256u + g * 64u + lane;
++                    acc += (d1 * float(byte & 0xFu) - m1v) * xs[xb];
++                    acc += (d2 * float(byte >> 4u) - m2v) * xs[xb + 32u];
++                }
++            }
++        }
++        barrier();
++    }
++    red[t] = acc;
++    barrier();
++    if (lane < 16u) red[t] += red[t + 16u];
++    barrier();
++    if (lane < 8u) red[t] += red[t + 8u];
++    barrier();
++    if (lane < 4u) red[t] += red[t + 4u];
++    barrier();
++    if (lane < 2u) red[t] += red[t + 2u];
++    barrier();
++    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
++}
+diff --git a/engine/vulkan/shaders/q4/q4k_mv_warp2.spv b/engine/vulkan/shaders/q4/q4k_mv_warp2.spv
+new file mode 100644
+index 0000000..f8cb5c8
+Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv_warp2.spv differ
+diff --git a/engine/vulkan/shaders/q4/q4k_mv_warp3.comp b/engine/vulkan/shaders/q4/q4k_mv_warp3.comp
+new file mode 100644
+index 0000000..8245be6
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/q4k_mv_warp3.comp
+@@ -0,0 +1,97 @@
++// q4k_mv_warp3.comp - Q4_K matvec v4: warp (32 lanes) per output row,
++// workgroup 256 = 8 rows. No barriers in the block loop.
++// Per block each lane: loads header words 0..3 ONCE (broadcast/uniform),
++// caches the 12 scale bytes in registers, then per 64-group loads ONE qs
++// byte (warp lanes read 32 consecutive bytes = coalesced) and uses both
++// nibbles for elems (lane) and (32+lane) of the group. x reads coalesced.
++// Warp reduction via shared at the end only.
++// Grid (ceil(rows/8),1,1), local 256. Push {n_in, rows}. Semantics = q4k_mv.comp.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
++layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
++
++layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++
++shared float red[256];
++
++void scale_min(uint j, uint sc0, uint sc1, uint sc2, uint sc3, uint sc4, uint sc5,
++               uint sc6, uint sc7, uint sc8, uint sc9, uint sc10, uint sc11,
++               out uint d, out uint m) {
++    uint qq0 = sc0, qq1 = sc1, qq2 = sc2, qq3 = sc3, qq4 = sc4, qq5 = sc5;
++    uint qq6 = sc6, qq7 = sc7, qq8 = sc8, qq9 = sc9, qq10 = sc10, qq11 = sc11;
++    if (j < 4u) {
++        d = j == 0u ? qq0 : j == 1u ? qq1 : j == 2u ? qq2 : qq3;
++        d &= 63u;
++        m = j == 0u ? qq4 : j == 1u ? qq5 : j == 2u ? qq6 : qq7;
++        m &= 63u;
++    } else if (j == 4u) {
++        d = (qq8 & 0xFu) | ((qq0 >> 6u) << 4u);
++        m = (qq8 >> 4u) | ((qq4 >> 6u) << 4u);
++    } else if (j == 5u) {
++        d = (qq9 & 0xFu) | ((qq1 >> 6u) << 4u);
++        m = (qq9 >> 4u) | ((qq5 >> 6u) << 4u);
++    } else if (j == 6u) {
++        d = (qq10 & 0xFu) | ((qq2 >> 6u) << 4u);
++        m = (qq10 >> 4u) | ((qq6 >> 6u) << 4u);
++    } else {
++        d = (qq11 & 0xFu) | ((qq3 >> 6u) << 4u);
++        m = (qq11 >> 4u) | ((qq7 >> 6u) << 4u);
++    }
++}
++
++void main() {
++    const uint t = gl_LocalInvocationID.x;       // 0..255
++    const uint warp = t >> 5u;                    // 0..7 rows per WG
++    const uint lane = t & 31u;
++    const uint row = gl_WorkGroupID.x * 8u + warp;
++    const bool live = row < pc.rows;
++    const uint nb = pc.n_in / 256u;
++    const uint row_bytes = nb * 144u;
++    const uint base = live ? row * row_bytes : 0u;
++    float acc = 0.0;
++    if (live) {
++        for (uint b = 0u; b < nb; ++b) {
++            const uint blk = base + b * 144u;
++            const uvec4 hv = w4[blk >> 4u];
++            const uint hw0 = hv.x, hw1 = hv.y, hw2 = hv.z, hw3 = hv.w;
++            const float d = unpackHalf2x16(hw0 & 0xFFFFu).x;
++            const float dmin = unpackHalf2x16((hw0 >> 16u) & 0xFFFFu).x;
++            const uint s0 = (hw1 >> 0u) & 0xFFu, s1 = (hw1 >> 8u) & 0xFFu;
++            const uint s2 = (hw1 >> 16u) & 0xFFu, s3 = (hw1 >> 24u) & 0xFFu;
++            const uint s4 = (hw2 >> 0u) & 0xFFu, s5 = (hw2 >> 8u) & 0xFFu;
++            const uint s6 = (hw2 >> 16u) & 0xFFu, s7 = (hw2 >> 24u) & 0xFFu;
++            const uint s8 = (hw3 >> 0u) & 0xFFu, s9 = (hw3 >> 8u) & 0xFFu;
++            const uint s10 = (hw3 >> 16u) & 0xFFu, s11 = (hw3 >> 24u) & 0xFFu;
++            uint is = 0u;
++            for (uint g = 0u; g < 4u; ++g) {
++                uint u1, v1, u2, v2;
++                scale_min(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u1, v1);
++                scale_min(is + 1u, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u2, v2);
++                const float d1 = d * float(u1), m1v = dmin * float(v1);
++                const float d2 = d * float(u2), m2v = dmin * float(v2);
++                const uint bq = blk + 16u + g * 32u + lane;
++                const uint byte = (w4[bq >> 4u][(bq >> 2u) & 3u] >> ((bq & 3u) * 8u)) & 0xFFu;
++                const uint xb = b * 256u + g * 64u + lane;
++                acc += (d1 * float(byte & 0xFu) - m1v) * x[xb];
++                acc += (d2 * float(byte >> 4u) - m2v) * x[xb + 32u];
++                is += 2u;
++            }
++        }
++    }
++    red[t] = acc;
++    barrier();
++    // reduce within each warp (8 groups of 32 in shared)
++    if (lane < 16u) red[t] += red[t + 16u];
++    barrier();
++    if (lane < 8u) red[t] += red[t + 8u];
++    barrier();
++    if (lane < 4u) red[t] += red[t + 4u];
++    barrier();
++    if (lane < 2u) red[t] += red[t + 2u];
++    barrier();
++    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
++}
+diff --git a/engine/vulkan/shaders/q4/q4k_mv_warp3.spv b/engine/vulkan/shaders/q4/q4k_mv_warp3.spv
+new file mode 100644
+index 0000000..fa2363e
+Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv_warp3.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5k_logits.comp b/engine/vulkan/shaders/q4/q5k_logits.comp
 new file mode 100644
 index 0000000..165fbcb
@@ -11557,10 +12195,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..1874fcd
+index 0000000..4908155
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,485 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -11634,7 +12272,7 @@ index 0000000..1874fcd
 +                  uint32_t type, uint32_t n_in, uint32_t rows, float scale, size_t woff) {
 +    const char* nm = nullptr;
 +    switch (type) {
-+        case 12: nm = "q4k_mv"; break;
++        case 12: nm = "q4k_mv_warp3"; break;
 +        case 16: nm = "iq2xxs_mv"; break;
 +        case 17: nm = "iq2xs_mv"; break;
 +        case 22: nm = "iq2s_mv"; break;
@@ -11648,7 +12286,7 @@ index 0000000..1874fcd
 +    vk::Dispatch d; d.p = &pipe[nm];
 +    d.args = {vk::Arg::B(W, woff), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows)};
 +    if (type == 8) d.args.push_back(vk::Arg::V(scale));
-+    d.grid[0] = (rows + 255) / 256; d.tg[0] = 256;
++    d.grid[0] = (type == 12) ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
 +    run1(d);
 +}
 +
@@ -11679,7 +12317,7 @@ index 0000000..1874fcd
 +        d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d);
 +    }
 +    if (std::getenv("Q4RUN_TRACE")) {
-+        flush();
++        flushsync();
 +        const float* m = mixed.as<float>(); const float* g8 = gatebuf.as<float>(); const float* x8 = xn.as<float>();
 +        std::fprintf(stderr, "trace mix(%s): xn0=%g gate0=%g mixed0=%g mixed1=%g\n", norm.c_str(), x8[0], g8[0], m[0], m[1]);
 +    }
@@ -11698,14 +12336,14 @@ index 0000000..1874fcd
 +        shard_base.push_back(m);
 +    }
 +    ctx.kernel_dir = "shaders/q4";
-+    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
++    int lib = ctx.compile({"q4k_mv.comp", "q4k_mv_warp3.comp", "q6k_mv.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
 +                           "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp",
 +                           "q5k_logits.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
 +                           "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
 +                           "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
 +                           "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
 +                           "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp"});
-+    const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
++    const char* names[] = {"q4k_mv", "q4k_mv_warp3", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
 +                           "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
 +                           "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
 +                           "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
@@ -11784,7 +12422,7 @@ index 0000000..1874fcd
 +}
 +
 +void Runner::reset_state() {
-+    flush();
++    flushsync();
 +    pos = 0;
 +    for (auto& b : conv_state) std::memset(b.ptr, 0, b.bytes);
 +    for (auto& b : delta_state) std::memset(b.ptr, 0, b.bytes);
@@ -11794,6 +12432,7 @@ index 0000000..1874fcd
 +}
 +
 +int Runner::step(int32_t tok) {
++    cur_seg = "embed";
 +    // embed broadcast
 +    {
 +        uint32_t* id = idbuf.as<uint32_t>(); *id = (uint32_t)tok;
@@ -11802,7 +12441,7 @@ index 0000000..1874fcd
 +        d.args = {vk::Arg::B(DW("token_embd.weight")), vk::Arg::B(idbuf), vk::Arg::B(emb1),
 +                  vk::Arg::V(NE), vk::Arg::V((uint32_t)(te->nbytes / te->dims[1]))};
 +        d.grid[0] = 1; d.tg[0] = 256; run1(d);
-+        flush();  // host reads emb1 below
++        flushsync();  // host reads emb1 below
 +        float* st = streams.as<float>(); const float* e = emb1.as<float>();
 +        for (uint32_t s = 0; s < HC; ++s) std::memcpy(st + (size_t)s * NE, e, NE * 4);
 +        if (std::getenv("Q4RUN_TRACE"))
@@ -11810,6 +12449,7 @@ index 0000000..1874fcd
 +    }
 +
 +    for (int il = 0; il < nlay; ++il) {
++        cur_seg = "dense";
 +        const bool is_attn = (il % 4 == 3);
 +        if (il == 1 && !std::getenv("Q4RUN_NOPLE")) {
 +            // PLE (CPU-tool semantics: empty predecessor history)
@@ -11862,7 +12502,7 @@ index 0000000..1874fcd
 +                          vk::Arg::B(ple_gated), vk::Arg::B(streams), vk::Arg::V(HID), vk::Arg::V(4u),
 +                          vk::Arg::V(3u), vk::Arg::V(9u)};
 +                d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
-+            flush();  // ple_conv (in tape) reads ple_hist; host shifts it below
++            flushsync();  // ple_conv (in tape) reads ple_hist; host shifts it below
 +            float* hist = ple_hist.as<float>();
 +            std::memmove(hist, hist + HID, 8 * HID * 4);
 +            std::memcpy(hist + 8 * HID, ple_nrm.as<float>(), HID * 4);
@@ -11959,7 +12599,8 @@ index 0000000..1874fcd
 +        {   vk::Dispatch d; d.p = &pipe["moe_route"];
 +            d.args = {vk::Arg::B(logits), vk::Arg::B(idxbuf), vk::Arg::B(wselbuf), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
 +            d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-+        flush();  // host reads idx/wsel below; experts staged before more tape
++        flushsync();  // host reads idx/wsel below; experts staged before more tape
++        cur_seg = "expert";
 +        std::memset(block.ptr, 0, NE * 4);
 +        const uint32_t* eidx = idxbuf.as<uint32_t>();
 +        {
@@ -12013,13 +12654,19 @@ index 0000000..1874fcd
 +        {   vk::Dispatch d; d.p = &pipe["hc_combine"];
 +            d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC)};
 +            d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
++        flush();  // segment boundary: experts of this layer done (profile splits dense/expert)
 +    }
 +
-+    flush();  // caller reads streams / argmax after step()
++    cur_seg = "tail";
++    flushsync();  // caller reads streams / argmax after step()
 +    ++pos;
-+    if (std::getenv("Q4RUN_PROFILE") && pos % 8 == 0)
-+        std::fprintf(stderr, "profile @pos %u: run=%.2fs (%llu disp) stage=%.2fs\n", pos, prof_run_s,
-+                     (unsigned long long)prof_nd, prof_stage_s);
++    if (std::getenv("Q4RUN_PROFILE") && pos % 8 == 0) {
++        std::fprintf(stderr, "profile @pos %u segments:\n", pos);
++        for (auto& kv : prof_seg)
++            std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
++                         (unsigned long long)kv.second.second);
++        std::fprintf(stderr, "  stage=%.2fs\n", prof_stage_s);
++    }
 +    if (nlay != 40) return -1;
 +    // head
 +    hc_mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", true);
@@ -12032,17 +12679,17 @@ index 0000000..1874fcd
 +    {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
 +        d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
 +        d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-+    flush();  // argmax result read below
++    flushsync();  // argmax result read below
 +    return (int)outidx.as<uint32_t>()[0];
 +}
 +
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..69fd859
+index 0000000..540c696
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,83 @@
 +// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
 +// per-token expert staging from mmap, sequential tape of the gated q4
 +// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
@@ -12057,6 +12704,7 @@ index 0000000..69fd859
 +#include <chrono>
 +#include <cstdint>
 +#include <cstdlib>
++#include <map>
 +#include <memory>
 +#include <string>
 +#include <unordered_map>
@@ -12100,15 +12748,27 @@ index 0000000..69fd859
 +    void run1(vk::Dispatch& d) { tape.push_back(d); }
 +    void flush() {
 +        if (tape.empty()) return;
-+        if (std::getenv("Q4RUN_PROFILE")) {
-+            auto t0 = std::chrono::steady_clock::now();
-+            ctx.run_graph(tape);
-+            prof_run_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-+            prof_nd += tape.size();
-+        } else ctx.run_graph(tape);
++        vk::Context::Recorded r = ctx.record_graph(tape);
++        ctx.submit(r);
++        pending.push_back({r, cur_seg.empty() ? "other" : cur_seg, (uint64_t)tape.size()});
 +        tape.clear();
 +    }
++    void sync() {
++        for (auto& pe : pending) {
++            double s = ctx.wait(pe.r);
++            if (std::getenv("Q4RUN_PROFILE")) {
++                auto& e = prof_seg[pe.label];
++                e.first += s * 1000.0; e.second += pe.nd;
++            }
++        }
++        pending.clear();
++    }
++    void flushsync() { flush(); sync(); }
++    struct Pend { vk::Context::Recorded r; std::string label; uint64_t nd; };
++    std::vector<Pend> pending;
 +    std::vector<vk::Dispatch> tape;
++    std::string cur_seg;
++    std::map<std::string, std::pair<double, uint64_t>> prof_seg;
 +    double prof_run_s = 0.0; uint64_t prof_nd = 0; double prof_stage_s = 0.0;
 +};
 +
@@ -14731,6 +15391,245 @@ index 0000000..f45619e
 +    std::fprintf(stderr, "PASS iq2xs_mv\n");
 +    return 0;
 +}
+diff --git a/engine/vulkan/tests/iq2xxs_mv_b_test.cpp b/engine/vulkan/tests/iq2xxs_mv_b_test.cpp
+new file mode 100644
+index 0000000..9074ef4
+--- /dev/null
++++ b/engine/vulkan/tests/iq2xxs_mv_b_test.cpp
+@@ -0,0 +1,233 @@
++// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
++// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
++// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
++// deterministic bytes; odd row count exercises the grid tail. Then a
++// 8192x2048 timing shape (the GDN trunk projection size) printed for the
++// ledger - timing is report-only, parity is the gate.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static float f16_to_f32(uint16_t h) {
++    uint32_t sign = (h & 0x8000u) << 16;
++    int exp = (h >> 10) & 0x1f;
++    uint32_t frac = h & 0x3ffu;
++    uint32_t bits;
++    if (exp == 0) {
++        if (frac == 0) bits = sign;
++        else {
++            exp = -14;
++            while (!(frac & 0x400u)) { frac <<= 1; --exp; }
++            frac &= 0x3ffu;
++            bits = sign | ((uint32_t)(exp + 127) << 23) | (frac << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7f800000u | (frac << 13);
++    } else {
++        bits = sign | ((uint32_t)(exp + 112) << 23) | (frac << 13);
++    }
++    float f;
++    std::memcpy(&f, &bits, 4);
++    return f;
++}
++
++
++static const uint64_t IQ2XXS_GRID[256] = {
++0x0808080808080808,0x080808080808082b,0x0808080808081919,0x0808080808082b08,
++0x0808080808082b2b,0x0808080808190819,0x0808080808191908,0x08080808082b0808,
++0x08080808082b082b,0x08080808082b2b08,0x08080808082b2b2b,0x0808080819080819,
++0x0808080819081908,0x0808080819190808,0x0808080819192b08,0x08080808192b0819,
++0x08080808192b1908,0x080808082b080808,0x080808082b08082b,0x080808082b082b2b,
++0x080808082b2b082b,0x0808081908080819,0x0808081908081908,0x0808081908190808,
++0x0808081908191919,0x0808081919080808,0x080808192b081908,0x080808192b192b08,
++0x0808082b08080808,0x0808082b0808082b,0x0808082b082b082b,0x0808082b2b08082b,
++0x0808190808080819,0x0808190808081908,0x0808190808190808,0x08081908082b0819,
++0x08081908082b1908,0x0808190819080808,0x080819081908082b,0x0808190819082b08,
++0x08081908192b0808,0x080819082b080819,0x080819082b081908,0x080819082b190808,
++0x080819082b2b1908,0x0808191908080808,0x080819190808082b,0x0808191908082b08,
++0x08081919082b0808,0x080819191908192b,0x08081919192b2b19,0x080819192b080808,
++0x080819192b190819,0x0808192b08082b19,0x0808192b08190808,0x0808192b19080808,
++0x0808192b2b081908,0x0808192b2b2b1908,0x08082b0808080808,0x08082b0808081919,
++0x08082b0808082b08,0x08082b0808191908,0x08082b08082b2b08,0x08082b0819080819,
++0x08082b0819081908,0x08082b0819190808,0x08082b081919082b,0x08082b082b082b08,
++0x08082b1908081908,0x08082b1919080808,0x08082b2b0808082b,0x08082b2b08191908,
++0x0819080808080819,0x0819080808081908,0x0819080808190808,0x08190808082b0819,
++0x0819080819080808,0x08190808192b0808,0x081908082b081908,0x081908082b190808,
++0x081908082b191919,0x0819081908080808,0x0819081908082b08,0x08190819082b0808,
++0x0819081919190808,0x0819081919192b2b,0x081908192b080808,0x0819082b082b1908,
++0x0819082b19081919,0x0819190808080808,0x0819190808082b08,0x08191908082b0808,
++0x08191908082b1919,0x0819190819082b19,0x081919082b080808,0x0819191908192b08,
++0x08191919192b082b,0x0819192b08080808,0x0819192b0819192b,0x08192b0808080819,
++0x08192b0808081908,0x08192b0808190808,0x08192b0819080808,0x08192b082b080819,
++0x08192b1908080808,0x08192b1908081919,0x08192b192b2b0808,0x08192b2b19190819,
++0x082b080808080808,0x082b08080808082b,0x082b080808082b2b,0x082b080819081908,
++0x082b0808192b0819,0x082b08082b080808,0x082b08082b08082b,0x082b0819082b2b19,
++0x082b081919082b08,0x082b082b08080808,0x082b082b0808082b,0x082b190808080819,
++0x082b190808081908,0x082b190808190808,0x082b190819080808,0x082b19081919192b,
++0x082b191908080808,0x082b191919080819,0x082b1919192b1908,0x082b192b2b190808,
++0x082b2b0808082b08,0x082b2b08082b0808,0x082b2b082b191908,0x082b2b2b19081908,
++0x1908080808080819,0x1908080808081908,0x1908080808190808,0x1908080808192b08,
++0x19080808082b0819,0x19080808082b1908,0x1908080819080808,0x1908080819082b08,
++0x190808081919192b,0x19080808192b0808,0x190808082b080819,0x190808082b081908,
++0x190808082b190808,0x1908081908080808,0x19080819082b0808,0x19080819192b0819,
++0x190808192b080808,0x190808192b081919,0x1908082b08080819,0x1908082b08190808,
++0x1908082b19082b08,0x1908082b1919192b,0x1908082b192b2b08,0x1908190808080808,
++0x1908190808082b08,0x19081908082b0808,0x190819082b080808,0x190819082b192b19,
++0x190819190819082b,0x19081919082b1908,0x1908192b08080808,0x19082b0808080819,
++0x19082b0808081908,0x19082b0808190808,0x19082b0819080808,0x19082b0819081919,
++0x19082b1908080808,0x19082b1919192b08,0x19082b19192b0819,0x19082b192b08082b,
++0x19082b2b19081919,0x19082b2b2b190808,0x1919080808080808,0x1919080808082b08,
++0x1919080808190819,0x1919080808192b19,0x19190808082b0808,0x191908082b080808,
++0x191908082b082b08,0x1919081908081908,0x191908191908082b,0x191908192b2b1908,
++0x1919082b2b190819,0x191919082b190808,0x191919082b19082b,0x1919191908082b2b,
++0x1919192b08080819,0x1919192b19191908,0x19192b0808080808,0x19192b0808190819,
++0x19192b0808192b19,0x19192b08192b1908,0x19192b1919080808,0x19192b2b08082b08,
++0x192b080808081908,0x192b080808190808,0x192b080819080808,0x192b0808192b2b08,
++0x192b081908080808,0x192b081919191919,0x192b082b08192b08,0x192b082b192b0808,
++0x192b190808080808,0x192b190808081919,0x192b191908190808,0x192b19190819082b,
++0x192b19192b081908,0x192b2b081908082b,0x2b08080808080808,0x2b0808080808082b,
++0x2b08080808082b2b,0x2b08080819080819,0x2b0808082b08082b,0x2b08081908081908,
++0x2b08081908192b08,0x2b08081919080808,0x2b08082b08190819,0x2b08190808080819,
++0x2b08190808081908,0x2b08190808190808,0x2b08190808191919,0x2b08190819080808,
++0x2b081908192b0808,0x2b08191908080808,0x2b0819191908192b,0x2b0819192b191908,
++0x2b08192b08082b19,0x2b08192b19080808,0x2b08192b192b0808,0x2b082b080808082b,
++0x2b082b1908081908,0x2b082b2b08190819,0x2b19080808081908,0x2b19080808190808,
++0x2b190808082b1908,0x2b19080819080808,0x2b1908082b2b0819,0x2b1908190819192b,
++0x2b1908192b080808,0x2b19082b19081919,0x2b19190808080808,0x2b191908082b082b,
++0x2b19190819081908,0x2b19191919190819,0x2b192b082b080819,0x2b192b19082b0808,
++0x2b2b08080808082b,0x2b2b080819190808,0x2b2b08082b081919,0x2b2b081908082b19,
++0x2b2b082b08080808,0x2b2b190808192b08,0x2b2b2b0819190808,0x2b2b2b1908081908
++};
++static const uint8_t KSIGNS[128] = {
++0,129,130,3,132,5,6,135,136,9,10,139,12,141,142,15,
++144,17,18,147,20,149,150,23,24,153,154,27,156,29,30,159,
++160,33,34,163,36,165,166,39,40,169,170,43,172,45,46,175,
++48,177,178,51,180,53,54,183,184,57,58,187,60,189,190,63,
++192,65,66,195,68,197,198,71,72,201,202,75,204,77,78,207,
++80,209,210,83,212,85,86,215,216,89,90,219,92,221,222,95,
++96,225,226,99,228,101,102,231,232,105,106,235,108,237,238,111,
++240,113,114,243,116,245,246,119,120,249,250,123,252,125,126,255
++};
++static float cpu_block_dot(const uint8_t* block, const float* x) {
++    uint16_t db; std::memcpy(&db, block, 2);
++    const float d = f16_to_f32(db);
++    const uint16_t* qs16 = (const uint16_t*)(block + 2);
++    double total = 0.0;
++    for (int ib = 0; ib < 8; ++ib) {
++        uint32_t aux[2]; std::memcpy(aux, qs16 + 4*ib, 8);
++        const uint8_t* aux8 = (const uint8_t*)aux;
++        const float dbv = d * (0.5f + (float)(aux[1] >> 28)) * 0.25f;
++        for (int l = 0; l < 4; ++l) {
++            uint8_t signs = KSIGNS[(aux[1] >> (7*l)) & 127];
++            const uint8_t* grid = (const uint8_t*)&IQ2XXS_GRID[aux8[l]];
++            for (int j = 0; j < 8; ++j) {
++                float v = dbv * (float)grid[j];
++                if (signs & (1u << j)) v = -v;
++                total += (double)v * x[ib*32 + l*8 + j];
++            }
++        }
++    }
++    return (float)total;
++}
++
++
++static uint32_t rng_state = 0x9e3779b9u;
++static uint8_t rng_byte() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (uint8_t)(rng_state >> 24);
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"iq2xxs_mv_b.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "iq2xxs_mv_b");
++
++    const uint32_t n_in = 2048;
++    const uint32_t rows = 37;  // rows per expert (odd: grid tail)
++    const uint32_t nexp = 8;
++    const uint32_t estr = rows * (n_in / 256) * 66;
++    const uint32_t nb = n_in / 256;
++    std::vector<uint8_t> W((size_t)nexp * rows * nb * 66);
++    for (auto& b : W) b = rng_byte();
++    for (size_t blk2 = 0; blk2 < (size_t)nexp * rows * nb; ++blk2) {
++        uint8_t* b = &W[blk2 * 66];
++        uint16_t dv = (uint16_t)(0x3800u + (rng_byte() & 0x3F) * 16u);
++        std::memcpy(b, &dv, 2);
++    }
++    std::vector<float> x(n_in);
++    for (uint32_t i = 0; i < n_in; ++i) x[i] = std::sin((float)i * 0.013f) * 0.7f + (float)(i % 7) * 0.01f;
++
++    vk::Buffer bw = ctx.alloc(W.size());
++    vk::Buffer bx = ctx.alloc(x.size() * 4);
++    vk::Buffer by = ctx.alloc((size_t)nexp * rows * 4);
++    std::memcpy(bw.ptr, W.data(), W.size());
++    std::memcpy(bx.ptr, x.data(), x.size() * 4);
++
++    auto run = [&](uint32_t r) {
++        vk::Dispatch d;
++        d.p = &p;
++        d.args.push_back(vk::Arg::B(bw));
++        d.args.push_back(vk::Arg::B(bx));
++        d.args.push_back(vk::Arg::B(by));
++        d.args.push_back(vk::Arg::V(n_in));
++        d.args.push_back(vk::Arg::V(r));
++        d.args.push_back(vk::Arg::V(estr));
++        d.args.push_back(vk::Arg::V(0u));  // xstride: shared x
++        d.args.push_back(vk::Arg::V(nexp));
++        d.grid[0] = (r * nexp + 255) / 256;
++        d.tg[0] = 256;
++        return ctx.run({d});
++    };
++    double ms = run(rows);
++
++    const float* y = by.as<float>();
++    int bad = 0;
++    double max_rel = 0.0;
++    for (uint32_t s = 0; s < nexp; ++s) for (uint32_t r = 0; r < rows; ++r) {
++        double want = 0.0;
++        for (uint32_t b = 0; b < nb; ++b)
++            want += cpu_block_dot(&W[(((size_t)s * rows + r) * nb + b) * 66], &x[b * 256]);
++        double got = y[s * rows + r];
++        if (!std::isfinite(got) || !std::isfinite(want)) { std::fprintf(stderr, "nonfinite row %u\n", r); ++bad; }
++        double rel = std::fabs(got - want) / (std::fabs(want) + 1e-3);
++        if (rel > max_rel) max_rel = rel;
++        if (rel > 1e-3 && ++bad < 5)
++            std::fprintf(stderr, "row %u: got %g want %g rel %g\n", r, got, want, rel);
++    }
++    std::fprintf(stderr, "parity: rows=%u n_in=%u max_rel=%.3g gpu=%.3fms bad=%d\n",
++                 rows, n_in, max_rel, ms * 1e3, bad);
++    if (bad) return 1;
++
++    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
++    const uint32_t trows = 512; const uint32_t testr = trows * (n_in / 256) * 66;
++    vk::Buffer tw = ctx.alloc_device((size_t)nexp * trows * nb * 66);
++    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)nexp * trows * nb * 66);
++    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
++    vk::Buffer ty = ctx.alloc((size_t)nexp * trows * 4);
++    vk::Dispatch d;
++    d.p = &p;
++    d.args.push_back(vk::Arg::B(tw));
++    d.args.push_back(vk::Arg::B(bx));
++    d.args.push_back(vk::Arg::B(ty));
++    d.args.push_back(vk::Arg::V(n_in));
++    d.args.push_back(vk::Arg::V(trows));
++    d.args.push_back(vk::Arg::V(testr));
++    d.args.push_back(vk::Arg::V(0u));
++    d.args.push_back(vk::Arg::V(nexp));
++    d.grid[0] = (trows * nexp + 255) / 256;
++    d.tg[0] = 256;
++    double tms = 0.0;
++    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
++    double gib = (double)nexp * trows * nb * 66 / (1024.0 * 1024 * 1024);
++    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
++                 trows, n_in, tms * 1e3, gib / tms);
++    std::fprintf(stderr, "PASS iq2xxs_mv_b\n");
++    return 0;
++}
 diff --git a/engine/vulkan/tests/iq2xxs_mv_test.cpp b/engine/vulkan/tests/iq2xxs_mv_test.cpp
 new file mode 100644
 index 0000000..d5bc4ad
@@ -15850,6 +16749,172 @@ index 0000000..014eb59
 +    std::fprintf(stderr, "PASS q4_runner\n");
 +    return 0;
 +}
+diff --git a/engine/vulkan/tests/q4k_mv_coop_test.cpp b/engine/vulkan/tests/q4k_mv_coop_test.cpp
+new file mode 100644
+index 0000000..3d2fe77
+--- /dev/null
++++ b/engine/vulkan/tests/q4k_mv_coop_test.cpp
+@@ -0,0 +1,160 @@
++// q4k_mv_test.cpp - parity gate for q4/q4k_mv.comp vs a CPU oracle that
++// mirrors wubuwizard gguf_reader.c dequantize_q4_K_row + dot semantics
++// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
++// deterministic bytes; odd row count exercises the grid tail. Then a
++// 8192x2048 timing shape (the GDN trunk projection size) printed for the
++// ledger - timing is report-only, parity is the gate.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static float f16_to_f32(uint16_t h) {
++    uint32_t sign = (h & 0x8000u) << 16;
++    int exp = (h >> 10) & 0x1f;
++    uint32_t frac = h & 0x3ffu;
++    uint32_t bits;
++    if (exp == 0) {
++        if (frac == 0) bits = sign;
++        else {
++            exp = -14;
++            while (!(frac & 0x400u)) { frac <<= 1; --exp; }
++            frac &= 0x3ffu;
++            bits = sign | ((uint32_t)(exp + 127) << 23) | (frac << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7f800000u | (frac << 13);
++    } else {
++        bits = sign | ((uint32_t)(exp + 112) << 23) | (frac << 13);
++    }
++    float f;
++    std::memcpy(&f, &bits, 4);
++    return f;
++}
++
++static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
++    if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
++    else {
++        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
++        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
++    }
++}
++
++static float cpu_block_dot(const uint8_t* block, const float* x) {
++    uint16_t db, mb;
++    std::memcpy(&db, block, 2);
++    std::memcpy(&mb, block + 2, 2);
++    const float d = f16_to_f32(db), dmin = f16_to_f32(mb);
++    const uint8_t* scales = block + 4;
++    const uint8_t* qs = block + 16;
++    double total = 0.0;
++    int is = 0;
++    for (int j = 0; j < 256; j += 64) {
++        uint8_t sc, m;
++        get_scale_min_k4(is + 0, scales, &sc, &m);
++        const float d1 = d * sc, m1 = dmin * m;
++        get_scale_min_k4(is + 1, scales, &sc, &m);
++        const float d2 = d * sc, m2 = dmin * m;
++        const uint8_t* bq = qs + j / 2;
++        for (int l = 0; l < 32; ++l) {
++            total += (double)(d1 * (bq[l] & 0xF) - m1) * x[j + l];
++            total += (double)(d2 * (bq[l] >> 4) - m2) * x[j + 32 + l];
++        }
++        is += 2;
++    }
++    return (float)total;
++}
++
++static uint32_t rng_state = 0x9e3779b9u;
++static uint8_t rng_byte() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (uint8_t)(rng_state >> 24);
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"q4k_mv_coop.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "q4k_mv_coop");
++
++    const uint32_t n_in = 2048;
++    const uint32_t rows = 37;  // odd: grid tail
++    const uint32_t nb = n_in / 256;
++    std::vector<uint8_t> W((size_t)rows * nb * 144);
++    for (auto& b : W) b = rng_byte();
++    // keep d/dmin finite+normal: force exponent bits of the two fp16 halves
++    for (size_t blk = 0; blk < (size_t)rows * nb; ++blk) {
++        uint8_t* b = &W[blk * 144];
++        uint16_t dv = (uint16_t)(0x3800u + (rng_byte() & 0x3F) * 16u);  // d in [1,2)
++        uint16_t mv = (uint16_t)(0x2C00u + (rng_byte() & 0x3F) * 16u);  // dmin in [0.125,0.25)
++        std::memcpy(b, &dv, 2); std::memcpy(b + 2, &mv, 2);
++    }
++    std::vector<float> x(n_in);
++    for (uint32_t i = 0; i < n_in; ++i) x[i] = std::sin((float)i * 0.013f) * 0.7f + (float)(i % 7) * 0.01f;
++
++    vk::Buffer bw = ctx.alloc(W.size());
++    vk::Buffer bx = ctx.alloc(x.size() * 4);
++    vk::Buffer by = ctx.alloc(rows * 4);
++    std::memcpy(bw.ptr, W.data(), W.size());
++    std::memcpy(bx.ptr, x.data(), x.size() * 4);
++
++    auto run = [&](uint32_t r) {
++        vk::Dispatch d;
++        d.p = &p;
++        d.args.push_back(vk::Arg::B(bw));
++        d.args.push_back(vk::Arg::B(bx));
++        d.args.push_back(vk::Arg::B(by));
++        d.args.push_back(vk::Arg::V(n_in));
++        d.args.push_back(vk::Arg::V(r));
++        d.grid[0] = r;
++        d.tg[0] = 128;
++        return ctx.run({d});
++    };
++    double ms = run(rows);
++
++    const float* y = by.as<float>();
++    int bad = 0;
++    double max_rel = 0.0;
++    for (uint32_t r = 0; r < rows; ++r) {
++        double want = 0.0;
++        for (uint32_t b = 0; b < nb; ++b)
++            want += cpu_block_dot(&W[((size_t)r * nb + b) * 144], &x[b * 256]);
++        double got = y[r];
++        if (!std::isfinite(got) || !std::isfinite(want)) { std::fprintf(stderr, "nonfinite row %u\n", r); ++bad; }
++        double rel = std::fabs(got - want) / (std::fabs(want) + 1e-3);
++        if (rel > max_rel) max_rel = rel;
++        if (rel > 1e-3 && ++bad < 5)
++            std::fprintf(stderr, "row %u: got %g want %g rel %g\n", r, got, want, rel);
++    }
++    std::fprintf(stderr, "parity: rows=%u n_in=%u max_rel=%.3g gpu=%.3fms bad=%d\n",
++                 rows, n_in, max_rel, ms * 1e3, bad);
++    if (bad) return 1;
++
++    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
++    const uint32_t trows = 8192;
++    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 144);
++    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 144);
++    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
++    vk::Buffer ty = ctx.alloc(trows * 4);
++    vk::Dispatch d;
++    d.p = &p;
++    d.args.push_back(vk::Arg::B(tw));
++    d.args.push_back(vk::Arg::B(bx));
++    d.args.push_back(vk::Arg::B(ty));
++    d.args.push_back(vk::Arg::V(n_in));
++    d.args.push_back(vk::Arg::V(trows));
++    d.grid[0] = trows;
++    d.tg[0] = 128;
++    double tms = 0.0;
++    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
++    double gib = (double)trows * nb * 144 / (1024.0 * 1024 * 1024);
++    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
++                 trows, n_in, tms * 1e3, gib / tms);
++    std::fprintf(stderr, "PASS q4k_mv\n");
++    return 0;
++}
 diff --git a/engine/vulkan/tests/q4k_mv_dp4a_test.cpp b/engine/vulkan/tests/q4k_mv_dp4a_test.cpp
 new file mode 100644
 index 0000000..b6affa5
@@ -16188,6 +17253,504 @@ index 0000000..df6683e
 +    d.args.push_back(vk::Arg::V(n_in));
 +    d.args.push_back(vk::Arg::V(trows));
 +    d.grid[0] = (trows + 255) / 256;
++    d.tg[0] = 256;
++    double tms = 0.0;
++    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
++    double gib = (double)trows * nb * 144 / (1024.0 * 1024 * 1024);
++    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
++                 trows, n_in, tms * 1e3, gib / tms);
++    std::fprintf(stderr, "PASS q4k_mv\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/q4k_mv_warp2_test.cpp b/engine/vulkan/tests/q4k_mv_warp2_test.cpp
+new file mode 100644
+index 0000000..ac6a3fe
+--- /dev/null
++++ b/engine/vulkan/tests/q4k_mv_warp2_test.cpp
+@@ -0,0 +1,160 @@
++// q4k_mv_test.cpp - parity gate for q4/q4k_mv.comp vs a CPU oracle that
++// mirrors wubuwizard gguf_reader.c dequantize_q4_K_row + dot semantics
++// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
++// deterministic bytes; odd row count exercises the grid tail. Then a
++// 8192x2048 timing shape (the GDN trunk projection size) printed for the
++// ledger - timing is report-only, parity is the gate.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static float f16_to_f32(uint16_t h) {
++    uint32_t sign = (h & 0x8000u) << 16;
++    int exp = (h >> 10) & 0x1f;
++    uint32_t frac = h & 0x3ffu;
++    uint32_t bits;
++    if (exp == 0) {
++        if (frac == 0) bits = sign;
++        else {
++            exp = -14;
++            while (!(frac & 0x400u)) { frac <<= 1; --exp; }
++            frac &= 0x3ffu;
++            bits = sign | ((uint32_t)(exp + 127) << 23) | (frac << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7f800000u | (frac << 13);
++    } else {
++        bits = sign | ((uint32_t)(exp + 112) << 23) | (frac << 13);
++    }
++    float f;
++    std::memcpy(&f, &bits, 4);
++    return f;
++}
++
++static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
++    if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
++    else {
++        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
++        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
++    }
++}
++
++static float cpu_block_dot(const uint8_t* block, const float* x) {
++    uint16_t db, mb;
++    std::memcpy(&db, block, 2);
++    std::memcpy(&mb, block + 2, 2);
++    const float d = f16_to_f32(db), dmin = f16_to_f32(mb);
++    const uint8_t* scales = block + 4;
++    const uint8_t* qs = block + 16;
++    double total = 0.0;
++    int is = 0;
++    for (int j = 0; j < 256; j += 64) {
++        uint8_t sc, m;
++        get_scale_min_k4(is + 0, scales, &sc, &m);
++        const float d1 = d * sc, m1 = dmin * m;
++        get_scale_min_k4(is + 1, scales, &sc, &m);
++        const float d2 = d * sc, m2 = dmin * m;
++        const uint8_t* bq = qs + j / 2;
++        for (int l = 0; l < 32; ++l) {
++            total += (double)(d1 * (bq[l] & 0xF) - m1) * x[j + l];
++            total += (double)(d2 * (bq[l] >> 4) - m2) * x[j + 32 + l];
++        }
++        is += 2;
++    }
++    return (float)total;
++}
++
++static uint32_t rng_state = 0x9e3779b9u;
++static uint8_t rng_byte() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (uint8_t)(rng_state >> 24);
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"q4k_mv_warp2.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "q4k_mv_warp2");
++
++    const uint32_t n_in = 2048;
++    const uint32_t rows = 37;  // odd: grid tail
++    const uint32_t nb = n_in / 256;
++    std::vector<uint8_t> W((size_t)rows * nb * 144);
++    for (auto& b : W) b = rng_byte();
++    // keep d/dmin finite+normal: force exponent bits of the two fp16 halves
++    for (size_t blk = 0; blk < (size_t)rows * nb; ++blk) {
++        uint8_t* b = &W[blk * 144];
++        uint16_t dv = (uint16_t)(0x3800u + (rng_byte() & 0x3F) * 16u);  // d in [1,2)
++        uint16_t mv = (uint16_t)(0x2C00u + (rng_byte() & 0x3F) * 16u);  // dmin in [0.125,0.25)
++        std::memcpy(b, &dv, 2); std::memcpy(b + 2, &mv, 2);
++    }
++    std::vector<float> x(n_in);
++    for (uint32_t i = 0; i < n_in; ++i) x[i] = std::sin((float)i * 0.013f) * 0.7f + (float)(i % 7) * 0.01f;
++
++    vk::Buffer bw = ctx.alloc(W.size());
++    vk::Buffer bx = ctx.alloc(x.size() * 4);
++    vk::Buffer by = ctx.alloc(rows * 4);
++    std::memcpy(bw.ptr, W.data(), W.size());
++    std::memcpy(bx.ptr, x.data(), x.size() * 4);
++
++    auto run = [&](uint32_t r) {
++        vk::Dispatch d;
++        d.p = &p;
++        d.args.push_back(vk::Arg::B(bw));
++        d.args.push_back(vk::Arg::B(bx));
++        d.args.push_back(vk::Arg::B(by));
++        d.args.push_back(vk::Arg::V(n_in));
++        d.args.push_back(vk::Arg::V(r));
++        d.grid[0] = (r + 7) / 8;
++        d.tg[0] = 256;
++        return ctx.run({d});
++    };
++    double ms = run(rows);
++
++    const float* y = by.as<float>();
++    int bad = 0;
++    double max_rel = 0.0;
++    for (uint32_t r = 0; r < rows; ++r) {
++        double want = 0.0;
++        for (uint32_t b = 0; b < nb; ++b)
++            want += cpu_block_dot(&W[((size_t)r * nb + b) * 144], &x[b * 256]);
++        double got = y[r];
++        if (!std::isfinite(got) || !std::isfinite(want)) { std::fprintf(stderr, "nonfinite row %u\n", r); ++bad; }
++        double rel = std::fabs(got - want) / (std::fabs(want) + 1e-3);
++        if (rel > max_rel) max_rel = rel;
++        if (rel > 1e-3 && ++bad < 5)
++            std::fprintf(stderr, "row %u: got %g want %g rel %g\n", r, got, want, rel);
++    }
++    std::fprintf(stderr, "parity: rows=%u n_in=%u max_rel=%.3g gpu=%.3fms bad=%d\n",
++                 rows, n_in, max_rel, ms * 1e3, bad);
++    if (bad) return 1;
++
++    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
++    const uint32_t trows = 8192;
++    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 144);
++    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 144);
++    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
++    vk::Buffer ty = ctx.alloc(trows * 4);
++    vk::Dispatch d;
++    d.p = &p;
++    d.args.push_back(vk::Arg::B(tw));
++    d.args.push_back(vk::Arg::B(bx));
++    d.args.push_back(vk::Arg::B(ty));
++    d.args.push_back(vk::Arg::V(n_in));
++    d.args.push_back(vk::Arg::V(trows));
++    d.grid[0] = (trows + 7) / 8;
++    d.tg[0] = 256;
++    double tms = 0.0;
++    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
++    double gib = (double)trows * nb * 144 / (1024.0 * 1024 * 1024);
++    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
++                 trows, n_in, tms * 1e3, gib / tms);
++    std::fprintf(stderr, "PASS q4k_mv\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/q4k_mv_warp3_test.cpp b/engine/vulkan/tests/q4k_mv_warp3_test.cpp
+new file mode 100644
+index 0000000..ce32ce2
+--- /dev/null
++++ b/engine/vulkan/tests/q4k_mv_warp3_test.cpp
+@@ -0,0 +1,160 @@
++// q4k_mv_test.cpp - parity gate for q4/q4k_mv.comp vs a CPU oracle that
++// mirrors wubuwizard gguf_reader.c dequantize_q4_K_row + dot semantics
++// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
++// deterministic bytes; odd row count exercises the grid tail. Then a
++// 8192x2048 timing shape (the GDN trunk projection size) printed for the
++// ledger - timing is report-only, parity is the gate.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static float f16_to_f32(uint16_t h) {
++    uint32_t sign = (h & 0x8000u) << 16;
++    int exp = (h >> 10) & 0x1f;
++    uint32_t frac = h & 0x3ffu;
++    uint32_t bits;
++    if (exp == 0) {
++        if (frac == 0) bits = sign;
++        else {
++            exp = -14;
++            while (!(frac & 0x400u)) { frac <<= 1; --exp; }
++            frac &= 0x3ffu;
++            bits = sign | ((uint32_t)(exp + 127) << 23) | (frac << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7f800000u | (frac << 13);
++    } else {
++        bits = sign | ((uint32_t)(exp + 112) << 23) | (frac << 13);
++    }
++    float f;
++    std::memcpy(&f, &bits, 4);
++    return f;
++}
++
++static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
++    if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
++    else {
++        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
++        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
++    }
++}
++
++static float cpu_block_dot(const uint8_t* block, const float* x) {
++    uint16_t db, mb;
++    std::memcpy(&db, block, 2);
++    std::memcpy(&mb, block + 2, 2);
++    const float d = f16_to_f32(db), dmin = f16_to_f32(mb);
++    const uint8_t* scales = block + 4;
++    const uint8_t* qs = block + 16;
++    double total = 0.0;
++    int is = 0;
++    for (int j = 0; j < 256; j += 64) {
++        uint8_t sc, m;
++        get_scale_min_k4(is + 0, scales, &sc, &m);
++        const float d1 = d * sc, m1 = dmin * m;
++        get_scale_min_k4(is + 1, scales, &sc, &m);
++        const float d2 = d * sc, m2 = dmin * m;
++        const uint8_t* bq = qs + j / 2;
++        for (int l = 0; l < 32; ++l) {
++            total += (double)(d1 * (bq[l] & 0xF) - m1) * x[j + l];
++            total += (double)(d2 * (bq[l] >> 4) - m2) * x[j + 32 + l];
++        }
++        is += 2;
++    }
++    return (float)total;
++}
++
++static uint32_t rng_state = 0x9e3779b9u;
++static uint8_t rng_byte() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (uint8_t)(rng_state >> 24);
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"q4k_mv_warp3.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "q4k_mv_warp3");
++
++    const uint32_t n_in = 2048;
++    const uint32_t rows = 37;  // odd: grid tail
++    const uint32_t nb = n_in / 256;
++    std::vector<uint8_t> W((size_t)rows * nb * 144);
++    for (auto& b : W) b = rng_byte();
++    // keep d/dmin finite+normal: force exponent bits of the two fp16 halves
++    for (size_t blk = 0; blk < (size_t)rows * nb; ++blk) {
++        uint8_t* b = &W[blk * 144];
++        uint16_t dv = (uint16_t)(0x3800u + (rng_byte() & 0x3F) * 16u);  // d in [1,2)
++        uint16_t mv = (uint16_t)(0x2C00u + (rng_byte() & 0x3F) * 16u);  // dmin in [0.125,0.25)
++        std::memcpy(b, &dv, 2); std::memcpy(b + 2, &mv, 2);
++    }
++    std::vector<float> x(n_in);
++    for (uint32_t i = 0; i < n_in; ++i) x[i] = std::sin((float)i * 0.013f) * 0.7f + (float)(i % 7) * 0.01f;
++
++    vk::Buffer bw = ctx.alloc(W.size());
++    vk::Buffer bx = ctx.alloc(x.size() * 4);
++    vk::Buffer by = ctx.alloc(rows * 4);
++    std::memcpy(bw.ptr, W.data(), W.size());
++    std::memcpy(bx.ptr, x.data(), x.size() * 4);
++
++    auto run = [&](uint32_t r) {
++        vk::Dispatch d;
++        d.p = &p;
++        d.args.push_back(vk::Arg::B(bw));
++        d.args.push_back(vk::Arg::B(bx));
++        d.args.push_back(vk::Arg::B(by));
++        d.args.push_back(vk::Arg::V(n_in));
++        d.args.push_back(vk::Arg::V(r));
++        d.grid[0] = (r + 7) / 8;
++        d.tg[0] = 256;
++        return ctx.run({d});
++    };
++    double ms = run(rows);
++
++    const float* y = by.as<float>();
++    int bad = 0;
++    double max_rel = 0.0;
++    for (uint32_t r = 0; r < rows; ++r) {
++        double want = 0.0;
++        for (uint32_t b = 0; b < nb; ++b)
++            want += cpu_block_dot(&W[((size_t)r * nb + b) * 144], &x[b * 256]);
++        double got = y[r];
++        if (!std::isfinite(got) || !std::isfinite(want)) { std::fprintf(stderr, "nonfinite row %u\n", r); ++bad; }
++        double rel = std::fabs(got - want) / (std::fabs(want) + 1e-3);
++        if (rel > max_rel) max_rel = rel;
++        if (rel > 1e-3 && ++bad < 5)
++            std::fprintf(stderr, "row %u: got %g want %g rel %g\n", r, got, want, rel);
++    }
++    std::fprintf(stderr, "parity: rows=%u n_in=%u max_rel=%.3g gpu=%.3fms bad=%d\n",
++                 rows, n_in, max_rel, ms * 1e3, bad);
++    if (bad) return 1;
++
++    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
++    const uint32_t trows = 8192;
++    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 144);
++    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 144);
++    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
++    vk::Buffer ty = ctx.alloc(trows * 4);
++    vk::Dispatch d;
++    d.p = &p;
++    d.args.push_back(vk::Arg::B(tw));
++    d.args.push_back(vk::Arg::B(bx));
++    d.args.push_back(vk::Arg::B(ty));
++    d.args.push_back(vk::Arg::V(n_in));
++    d.args.push_back(vk::Arg::V(trows));
++    d.grid[0] = (trows + 7) / 8;
++    d.tg[0] = 256;
++    double tms = 0.0;
++    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
++    double gib = (double)trows * nb * 144 / (1024.0 * 1024 * 1024);
++    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
++                 trows, n_in, tms * 1e3, gib / tms);
++    std::fprintf(stderr, "PASS q4k_mv\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/q4k_mv_warp_test.cpp b/engine/vulkan/tests/q4k_mv_warp_test.cpp
+new file mode 100644
+index 0000000..eda851a
+--- /dev/null
++++ b/engine/vulkan/tests/q4k_mv_warp_test.cpp
+@@ -0,0 +1,160 @@
++// q4k_mv_test.cpp - parity gate for q4/q4k_mv.comp vs a CPU oracle that
++// mirrors wubuwizard gguf_reader.c dequantize_q4_K_row + dot semantics
++// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
++// deterministic bytes; odd row count exercises the grid tail. Then a
++// 8192x2048 timing shape (the GDN trunk projection size) printed for the
++// ledger - timing is report-only, parity is the gate.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static float f16_to_f32(uint16_t h) {
++    uint32_t sign = (h & 0x8000u) << 16;
++    int exp = (h >> 10) & 0x1f;
++    uint32_t frac = h & 0x3ffu;
++    uint32_t bits;
++    if (exp == 0) {
++        if (frac == 0) bits = sign;
++        else {
++            exp = -14;
++            while (!(frac & 0x400u)) { frac <<= 1; --exp; }
++            frac &= 0x3ffu;
++            bits = sign | ((uint32_t)(exp + 127) << 23) | (frac << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7f800000u | (frac << 13);
++    } else {
++        bits = sign | ((uint32_t)(exp + 112) << 23) | (frac << 13);
++    }
++    float f;
++    std::memcpy(&f, &bits, 4);
++    return f;
++}
++
++static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
++    if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
++    else {
++        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
++        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
++    }
++}
++
++static float cpu_block_dot(const uint8_t* block, const float* x) {
++    uint16_t db, mb;
++    std::memcpy(&db, block, 2);
++    std::memcpy(&mb, block + 2, 2);
++    const float d = f16_to_f32(db), dmin = f16_to_f32(mb);
++    const uint8_t* scales = block + 4;
++    const uint8_t* qs = block + 16;
++    double total = 0.0;
++    int is = 0;
++    for (int j = 0; j < 256; j += 64) {
++        uint8_t sc, m;
++        get_scale_min_k4(is + 0, scales, &sc, &m);
++        const float d1 = d * sc, m1 = dmin * m;
++        get_scale_min_k4(is + 1, scales, &sc, &m);
++        const float d2 = d * sc, m2 = dmin * m;
++        const uint8_t* bq = qs + j / 2;
++        for (int l = 0; l < 32; ++l) {
++            total += (double)(d1 * (bq[l] & 0xF) - m1) * x[j + l];
++            total += (double)(d2 * (bq[l] >> 4) - m2) * x[j + 32 + l];
++        }
++        is += 2;
++    }
++    return (float)total;
++}
++
++static uint32_t rng_state = 0x9e3779b9u;
++static uint8_t rng_byte() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (uint8_t)(rng_state >> 24);
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"q4k_mv_warp.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "q4k_mv_warp");
++
++    const uint32_t n_in = 2048;
++    const uint32_t rows = 37;  // odd: grid tail
++    const uint32_t nb = n_in / 256;
++    std::vector<uint8_t> W((size_t)rows * nb * 144);
++    for (auto& b : W) b = rng_byte();
++    // keep d/dmin finite+normal: force exponent bits of the two fp16 halves
++    for (size_t blk = 0; blk < (size_t)rows * nb; ++blk) {
++        uint8_t* b = &W[blk * 144];
++        uint16_t dv = (uint16_t)(0x3800u + (rng_byte() & 0x3F) * 16u);  // d in [1,2)
++        uint16_t mv = (uint16_t)(0x2C00u + (rng_byte() & 0x3F) * 16u);  // dmin in [0.125,0.25)
++        std::memcpy(b, &dv, 2); std::memcpy(b + 2, &mv, 2);
++    }
++    std::vector<float> x(n_in);
++    for (uint32_t i = 0; i < n_in; ++i) x[i] = std::sin((float)i * 0.013f) * 0.7f + (float)(i % 7) * 0.01f;
++
++    vk::Buffer bw = ctx.alloc(W.size());
++    vk::Buffer bx = ctx.alloc(x.size() * 4);
++    vk::Buffer by = ctx.alloc(rows * 4);
++    std::memcpy(bw.ptr, W.data(), W.size());
++    std::memcpy(bx.ptr, x.data(), x.size() * 4);
++
++    auto run = [&](uint32_t r) {
++        vk::Dispatch d;
++        d.p = &p;
++        d.args.push_back(vk::Arg::B(bw));
++        d.args.push_back(vk::Arg::B(bx));
++        d.args.push_back(vk::Arg::B(by));
++        d.args.push_back(vk::Arg::V(n_in));
++        d.args.push_back(vk::Arg::V(r));
++        d.grid[0] = (r + 7) / 8;
++        d.tg[0] = 256;
++        return ctx.run({d});
++    };
++    double ms = run(rows);
++
++    const float* y = by.as<float>();
++    int bad = 0;
++    double max_rel = 0.0;
++    for (uint32_t r = 0; r < rows; ++r) {
++        double want = 0.0;
++        for (uint32_t b = 0; b < nb; ++b)
++            want += cpu_block_dot(&W[((size_t)r * nb + b) * 144], &x[b * 256]);
++        double got = y[r];
++        if (!std::isfinite(got) || !std::isfinite(want)) { std::fprintf(stderr, "nonfinite row %u\n", r); ++bad; }
++        double rel = std::fabs(got - want) / (std::fabs(want) + 1e-3);
++        if (rel > max_rel) max_rel = rel;
++        if (rel > 1e-3 && ++bad < 5)
++            std::fprintf(stderr, "row %u: got %g want %g rel %g\n", r, got, want, rel);
++    }
++    std::fprintf(stderr, "parity: rows=%u n_in=%u max_rel=%.3g gpu=%.3fms bad=%d\n",
++                 rows, n_in, max_rel, ms * 1e3, bad);
++    if (bad) return 1;
++
++    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
++    const uint32_t trows = 8192;
++    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 144);
++    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 144);
++    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
++    vk::Buffer ty = ctx.alloc(trows * 4);
++    vk::Dispatch d;
++    d.p = &p;
++    d.args.push_back(vk::Arg::B(tw));
++    d.args.push_back(vk::Arg::B(bx));
++    d.args.push_back(vk::Arg::B(ty));
++    d.args.push_back(vk::Arg::V(n_in));
++    d.args.push_back(vk::Arg::V(trows));
++    d.grid[0] = (trows + 7) / 8;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
 +    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
