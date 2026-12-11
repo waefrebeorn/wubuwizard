@@ -3718,3 +3718,53 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   silently corrupt. cm_test.c (designated inits) is the reference.
   Also: `cmd | tail; echo rc=$?` reports tail's rc -- redirect to
   file and read $? unpiped.
+
+## 2026-12-10 WAKEUP #37: CUDA sauce CORRECTED + int8-CM driver block (user: "if strata is faster YOU ARE DOING IT WRONG" -- right)
+- CORRECTION to wakeup #11: CUDA prefill engine for GGUF IQ is NOT the
+  dp4a kernel. nsys log line `sm120_tc=1` + code read: dispatch_only
+  runs k_ink_moe_iq_tc (ink_moe_cuda.cuh:1509) for IQ types -- INT8
+  tensor-core MMA m16n8k32_s8, weights dequantized to int8 fragments
+  in registers (ink_iq_wfrag), Q8_1_G32 acts fed as B fragment,
+  per-32-block fp32 scale FMA (dl*xd*C_int32, sequential over blocks),
+  DUAL lo/hi double-MMA for IQ2_XS/IQ2_S, DELTA term via precomputed
+  act-sum field s. dp4a kernels skip TC types (ink_rco_tc_skips).
+  Also: CUDA loads only 1690/3072 experts resident (hybrid tiering,
+  host-copied cold experts) yet hits 587 ppts.
+- TRUNK GAP (newly quantified): CUDA total prefill 0.87s; our non-MoE
+  pools alone (bf16_mm 1092 + f32_mm 515 + relpos 178 + mix 220 +
+  ctrl ~180 + norms ~100 ms) ~= 2.3s. Even zero-cost MoE caps Vulkan
+  at ~170 ppts. CUDA trunk uses TC GEMM; ours scalar FMA tiles.
+  fp16-CM trunk (slice3e) is the working-TC answer: CM-on-everything
+  already measures 235 ppts.
+- INT8 CLASSIC COOPMAT IS DRIVER-BROKEN on driver 615.71.09 +
+  glslang 11.16.7 (toy matrix, /tmp/icmtoy*.comp, all spirv-val-clean):
+  fp16 CM works everywhere (gu_cm/trunk in production). INT8:
+  global SSBO + CONSTANT-0 offset works (32thr and 256thr, maxerr=0);
+  shared-memory coopMatLoad/Store HANGS (any form);
+  dynamic offset (per-subgroup sg*512, uniform wg*512, load or store)
+  segfaults driver or hangs. storageBuffer8BitAccess enabled: no
+  change. ggml ships int8 MMQ (PR #12015) on other drivers/glslang --
+  likely sm_120/615-specific or glslang-codegen-specific. Do NOT
+  build int8-CM kernels here until driver/glslang moves; retest the
+  toy matrix after any driver update. WORKAROUND DESIGN if needed:
+  global-scratch staging + 32-thread WGs + cooperative per-kstep FMA
+  (uniform offsets still hang -> would need CONSTANT-offset loads,
+  i.e. 1 tile per dispatch -- impractical). PARKED as blocked.
+- slice3n gu_reg2 (CUDA-structure: 128/256thr warp-per-row, chunk16,
+  global Q8 acts, no shared staging): bit-identical fp to gu_reg
+  (per-lane accumulation order preserved) but IQ1_S 540.8ms vs
+  gu_reg 351.8ms (1.54x SLOWER) -- Vulkan global act reads lose to
+  cooperative shared staging here (CUDA reads acts from L1 global
+  coalesced; our Q8 stride-9 layout + SSBO path does not). REVERTED
+  (comp/spv/host wiring removed).
+- REG-at-decode probe: gate-relaxed REG to M<=8 -> decode 21.5->20.1,
+  fp flipped 73c3a0d1->5a404efa, gu_reg 1909.9 vs gu_situ 1617.5ms.
+  REJECTED + reverted.
+- NEXT (researched, substrate-proven): exact-class fp16 CM via
+  operand-split staging: IQ1_S (grid+delta) values are fp16-EXACT
+  (ints +-0.125, <256: 10 mantissa bits); stage values exact, apply
+  dl*xd in cooperative per-kstep FMA after coopMatStore (fp16 CM
+  shared loads work on this driver). Est. between gu_cm (345ms,
+  lossy) and gu_reg -- measure before committing to full port.
+  CM2 tensor-addressing decode callbacks remain the ggml-native
+  route (probe parked separately, no raw-speed edge at 512^3).
