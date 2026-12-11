@@ -188,6 +188,18 @@ int main(int argc, char **argv)
                 /* the reference's ple_conv_out is the conv term alone, not the sum, so it is not comparable to `streams`;
                  * comparing them produced a confidently wrong number once. */
                 printf("layer %d PLE applied\n", il);
+                { const char *dp = getenv("IN2_DUMP_PLE");
+                  if (dp) { FILE *f2 = fopen(dp, "wb");
+                      if (f2) { fwrite(streams, sizeof(float), (size_t) hcdim, f2); fclose(f2); }
+                      char b2[640];
+                      snprintf(b2, sizeof b2, "%s.emb", dp); f2 = fopen(b2, "wb");
+                      if (f2) { fwrite(plest.emb, sizeof(float), 2048, f2); fclose(f2); }
+                      snprintf(b2, sizeof b2, "%s.key", dp); f2 = fopen(b2, "wb");
+                      if (f2) { fwrite(plest.key, sizeof(float), (size_t) hcdim, f2); fclose(f2); }
+                      snprintf(b2, sizeof b2, "%s.val", dp); f2 = fopen(b2, "wb");
+                      if (f2) { fwrite(plest.value, sizeof(float), 2048, f2); fclose(f2); }
+                      snprintf(b2, sizeof b2, "%s.co", dp); f2 = fopen(b2, "wb");
+                      if (f2) { fwrite(plest.co, sizeof(float), (size_t) hcdim, f2); fclose(f2); } } }
             }
 
             wubu_q4_layer_t L; memset(&L, 0, sizeof L);
@@ -243,6 +255,10 @@ int main(int argc, char **argv)
             if (!wubu_qwen4_layer_step(&L, &d, streams, p, L.is_attn ? &kvs[il] : NULL, states + (size_t) il * nstate, scratch)) {
                 fprintf(stderr, "layer %d step failed\n", il); ok = 0;
             }
+            { const char *dp = getenv("IN2_DUMP_STREAMS");
+              if (dp && ok) { char fn2[512]; snprintf(fn2, sizeof fn2, "%s_L%d.f32", dp, il);
+                  FILE *f2 = fopen(fn2, "wb");
+                  if (f2) { fwrite(streams, sizeof(float), (size_t)(p + 1) * hcdim, f2); fclose(f2); } } }
 
             char fn[128]; int64_t nl = 0;
             snprintf(fn, sizeof fn, "l_last_L%d_0", il);
