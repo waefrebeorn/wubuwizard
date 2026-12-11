@@ -4216,3 +4216,4 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - LEG 37: fence spin-poll in vk_rt waits. Decode 23.4 tok/s.
 - LEG 38: route timer; prestage rejected (prev-token picks don't repeat). Decode 23.3. NEXT: coopmat probe for prefill + batched-miss GEMV.
 - LEG 39: PREFILL GEMM EXISTS. q8_act + q4k_gemm (KHR coopmat int8, subgroup 16x16x32). Gate relRMS 8.13e-05; 2513 GFLOPS @512x8192x2048. Decode runner untouched (23.3 tok/s). NEXT: BN64/BM128 tile tuning + Q8_0/Q6_K GEMMs + grouped expert GEMM + runner prefill path (GDN chunk scan, QSA chunk attn).
+- LEG 40: q4k_gemm register epilogue 3835 GFLOPS. Ablations: epilogue 41%, dequant 19%, MMA+loads ~40%. BK64/BN64 rejected. NEXT: q8_gemm (hc_down/shexp), q6k_gemm (ssm_out), expert grouped GEMM, runner prefill.

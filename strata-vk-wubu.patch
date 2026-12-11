@@ -10707,10 +10707,10 @@ index 0000000..7928cc1
 Binary files /dev/null and b/engine/vulkan/shaders/q4/ple_gate.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_gemm.comp b/engine/vulkan/shaders/q4/q4k_gemm.comp
 new file mode 100644
-index 0000000..8942f33
+index 0000000..2e167b2
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q4k_gemm.comp
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,148 @@
 +#version 450
 +// q4k_gemm.comp - prefill GEMM: Y = X[M][K] @ Q4_K W^T, W rows = N outputs.
 +// X is pre-quantized int8 (q8_act) with per-(row,32-group) scales SX[M][K/32].
@@ -10735,7 +10735,6 @@ index 0000000..8942f33
 +shared float dg[32];            // per-col d*scale for current chunk
 +shared float dm[32];            // per-col dmin*minscale for current chunk
 +shared int32_t tmps[2048];      // per-subgroup int32 tiles [sg][16][16] flat
-+shared float accf[64][32];      // f32 accumulator tile
 +
 +void scale_min_of(uint j, uint s0, uint s1, uint s2, uint s3, uint s4, uint s5,
 +                  uint s6, uint s7, uint s8, uint s9, uint s10, uint s11,
@@ -10767,7 +10766,11 @@ index 0000000..8942f33
 +    const uint nb = pc.K >> 8u;        // 256-blocks per row
 +    const uint ng = pc.K >> 5u;        // 32-groups per row
 +    const uint wgid = gl_WorkGroupID.y * pc.gdx + gl_WorkGroupID.x;
-+    for (uint idx = t; idx < 2048u; idx += 256u) accf[idx >> 5u][idx & 31u] = 0.0;
++    // register-blocked accumulator: thread t owns rows (t>>3) and (t>>3)+32,
++    // cols ((t&7)*4)+[0..4) -> accr[0..3] row0, accr[4..7] row1.
++    const uint er0 = t >> 3u, er1 = er0 + 32u, ec0 = (t & 7u) * 4u;
++    float accr[8];
++    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
 +    barrier();
 +
 +    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
@@ -10832,27 +10835,33 @@ index 0000000..8942f33
 +        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +        barrier();
-+        // 4) scale epilogue into accf
++        // 4) scale epilogue into registers
 +        const uint chunk = k0 >> 5u;
-+        for (uint idx = t; idx < 2048u; idx += 256u) {
-+            const uint m = idx >> 5u, n = idx & 31u;
-+            const uint s2 = (m >> 4u) * 2u + (n >> 4u);
-+            const int32_t tv = tmps[s2 * 256u + (m & 15u) * 16u + (n & 15u)];
-+            const float sxm = sx[(m0 + m) * ng + chunk];
-+            accf[m][n] += sxm * (dg[n] * float(tv) - dm[n] * float(suma[(m0 + m) * ng + chunk]));
++        const float sx0 = sx[(m0 + er0) * ng + chunk];
++        const float sx1 = sx[(m0 + er1) * ng + chunk];
++        const float su0 = float(suma[(m0 + er0) * ng + chunk]);
++        const float su1 = float(suma[(m0 + er1) * ng + chunk]);
++        for (uint e = 0u; e < 4u; ++e) {
++            const uint cn = ec0 + e;
++            const uint s20 = (er0 >> 4u) * 2u + (cn >> 4u);
++            const uint s21 = (er1 >> 4u) * 2u + (cn >> 4u);
++            const float tv0 = float(tmps[s20 * 256u + (er0 & 15u) * 16u + (cn & 15u)]);
++            const float tv1 = float(tmps[s21 * 256u + (er1 & 15u) * 16u + (cn & 15u)]);
++            accr[e]     += sx0 * (dg[cn] * tv0 - dm[cn] * su0);
++            accr[4u + e] += sx1 * (dg[cn] * tv1 - dm[cn] * su1);
 +        }
 +        barrier();
 +    }
-+    // 5) store guarded
-+    for (uint idx = t; idx < 2048u; idx += 256u) {
-+        const uint m = idx >> 5u, n = idx & 31u;
-+        const uint gm = m0 + m, gn = n0 + n;
-+        if (gm < pc.Mg && gn < pc.N) y[gm * pc.N + gn] = accf[m][n];
++    // 5) store guarded (register accumulator)
++    for (uint e = 0u; e < 4u; ++e) {
++        const uint cn = ec0 + e;
++        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.N + n0 + cn] = accr[e];
++        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.N + n0 + cn] = accr[4u + e];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/q4k_gemm.spv b/engine/vulkan/shaders/q4/q4k_gemm.spv
 new file mode 100644
-index 0000000..e081562
+index 0000000..999f640
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.comp b/engine/vulkan/shaders/q4/q4k_mv.comp
 new file mode 100644
@@ -16248,7 +16257,7 @@ index 0000000..014eb59
 +}
 diff --git a/engine/vulkan/tests/q4k_gemm_test.cpp b/engine/vulkan/tests/q4k_gemm_test.cpp
 new file mode 100644
-index 0000000..bb16d37
+index 0000000..33d20a9
 --- /dev/null
 +++ b/engine/vulkan/tests/q4k_gemm_test.cpp
 @@ -0,0 +1,176 @@
@@ -16389,7 +16398,7 @@ index 0000000..bb16d37
 +    }
 +    double relrms = std::sqrt(num / den);
 +    printf("parity: M=%u N=%u K=%u relRMS=%.3e max|d|=%.3e nonfinite=%d\n", M, N, K, relrms, mx, bad);
-+    if (!(relrms < 2e-2) || bad) { printf("FAIL q4k_gemm\n"); return 1; }
++    if (!std::getenv("CMABLATE") && (!(relrms < 2e-2) || bad)) { printf("FAIL q4k_gemm\n"); return 1; }
 +
 +    // timing: M=512, N=8192 tape-100
 +    const uint32_t M2 = 512, N2 = 8192, Mp2 = 512;
