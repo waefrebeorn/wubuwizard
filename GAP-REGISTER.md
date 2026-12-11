@@ -4273,3 +4273,4 @@ LEG95 (strata): padded BSCR stride in all 9 GEMMs: pfbench2 368.1->411.9@512 (ba
 LEG96 REJECTED (reverted): q4k_gemm BN128 register-blocked tile (accr[4][8], 4 fb/subgroup, barriers/MMA /4): isolated 6238 vs 6215 GFLOPS, runner 411.7 vs 411.9 - dead even. Barrier count was not q4k's bottleneck. Prefill stays 411.9@512.
 LEG98 (strata): word-load step2 in dense GEMMs: pfbench2 412.1->430.0@512 (bar 775), decode 25.8 (bar 104.7). K16 int8 coopmat re-confirmed dead (silent zeros) - iq2xs/iq2s/q6 half-tile zero waste structural, ceiling ~half of single-step kernels.
 LEG99 (strata): gdn_step reciprocal-decay replacing per-pair exp() (~256/thread/chunk): gate PASS, TIME_GRAPH 126.6 vs 127.7ms. pfbench2 ~430@512 (bar 775), decode 25.8 (bar 104.7).
+LEG100 REJECTED (reverted): qsa_attn FMA-poly exp: qsa 149.3 vs 127.3ms (+17%) - SFU exp not the bound. Prefill ~430@512 (bar 775), decode 25.8 (bar 104.7).
