@@ -4890,10 +4890,10 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..46f52f6 100644
+index 6707c27..864b42f 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,16 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,18 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
@@ -4907,6 +4907,8 @@ index 6707c27..46f52f6 100644
 +target_link_libraries(iq2xs_mv_test PRIVATE vk_rt)
 +add_executable(iq2s_mv_test tests/iq2s_mv_test.cpp)
 +target_link_libraries(iq2s_mv_test PRIVATE vk_rt)
++add_executable(q6k_mv_test tests/q6k_mv_test.cpp)
++target_link_libraries(q6k_mv_test PRIVATE vk_rt)
  
  # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
@@ -9736,6 +9738,91 @@ diff --git a/engine/vulkan/shaders/q4/q4k_mv_dp4a.spv b/engine/vulkan/shaders/q4
 new file mode 100644
 index 0000000..d0210f7
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv_dp4a.spv differ
+diff --git a/engine/vulkan/shaders/q4/q6k_mv.comp b/engine/vulkan/shaders/q4/q6k_mv.comp
+new file mode 100644
+index 0000000..d95524d
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/q6k_mv.comp
+@@ -0,0 +1,75 @@
++// q6k_mv.comp - Q6_K matvec (M=1) for Qwen4 trunk projections (ty14, x70).
++// One thread per output row. Block = 210 bytes / 256 elems: ql[128] (low 4
++// bits), qh[64] (high 2 bits), sc[16] int8, d(fp16) at +208. Per 128-half,
++// l in 0..31 (is=l/16): q1=((ql[l]&15)|((qh[l]&3)<<4))-32 -> elem l, sc[is];
++// q2: ql[l+32] low, qh>>2 -> elem l+32, sc[is+2]; q3: ql[l] hi, qh>>4 ->
++// elem l+64, sc[is+4]; q4: ql[l+32] hi, qh>>6 -> elem l+96, sc[is+6].
++// Second half advances ql+64, qh+32, sc+8. Semantics: gguf_reader.c
++// dequantize_q6_K_row. Packed get32 loads in groups of 4 l-values.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
++layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
++
++layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++
++uint byte_at(uint idx) {
++    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
++}
++float half_at(uint byte_idx) {
++    uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
++    return unpackHalf2x16(word).x;
++}
++uint get32(uint byteoff) {
++    const uint wi = byteoff >> 2u;
++    const uint sh = (byteoff & 3u) * 8u;
++    if (sh == 0u) return w[wi];
++    return (w[wi] >> sh) | (w[wi + 1u] << (32u - sh));
++}
++float s8(uint b) { return b >= 128u ? float(int(b) - 256) : float(b); }
++
++void main() {
++    const uint row = gl_GlobalInvocationID.x;
++    if (row >= pc.rows) return;
++    const uint nb = pc.n_in / 256u;
++    const uint base = row * nb * 210u;
++    float acc = 0.0;
++    for (uint b = 0u; b < nb; ++b) {
++        const uint blk = base + b * 210u;
++        const float d = half_at(blk + 208u);
++        for (uint hf = 0u; hf < 2u; ++hf) {
++            const uint ql0 = blk + hf * 64u;
++            const uint qh0 = blk + 128u + hf * 32u;
++            const uint sc0 = blk + 192u + hf * 8u;
++            for (uint l4 = 0u; l4 < 32u; l4 += 4u) {
++                const uint qla = get32(ql0 + l4);
++                const uint qlb = get32(ql0 + 32u + l4);
++                const uint qh4 = get32(qh0 + l4);
++                const uint is = l4 >> 4u;  // l/16 constant within group of 4? No: groups of 4 have same is since 16%4==0 and l4 steps of 4 -> is = l4/16 same for l4..l4+3 ✓
++                const float s0 = s8(byte_at(sc0 + is));
++                const float s2 = s8(byte_at(sc0 + is + 2u));
++                const float s4 = s8(byte_at(sc0 + is + 4u));
++                const float s6 = s8(byte_at(sc0 + is + 6u));
++                const uint xbase = b * 256u + hf * 128u;
++                for (uint t = 0u; t < 4u; ++t) {
++                    const uint l = l4 + t;
++                    const uint qa = (qla >> (t * 8u)) & 0xFFu;
++                    const uint qb = (qlb >> (t * 8u)) & 0xFFu;
++                    const uint qh = (qh4 >> (t * 8u)) & 0xFFu;
++                    const float q1 = float(int(qa & 0xFu) | (((qh >> 0u) & 3u) << 4u)) - 32.0;
++                    const float q2 = float(int(qb & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32.0;
++                    const float q3 = float(int(qa >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32.0;
++                    const float q4 = float(int(qb >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32.0;
++                    acc += d * s0 * q1 * x[xbase + l];
++                    acc += d * s2 * q2 * x[xbase + l + 32u];
++                    acc += d * s4 * q3 * x[xbase + l + 64u];
++                    acc += d * s6 * q4 * x[xbase + l + 96u];
++                }
++            }
++        }
++    }
++    y[row] = acc;
++}
+diff --git a/engine/vulkan/shaders/q4/q6k_mv.spv b/engine/vulkan/shaders/q4/q6k_mv.spv
+new file mode 100644
+index 0000000..a0490e1
+Binary files /dev/null and b/engine/vulkan/shaders/q4/q6k_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/q8_act_g32.comp b/engine/vulkan/shaders/q4/q8_act_g32.comp
 new file mode 100644
 index 0000000..783c455
@@ -12515,6 +12602,170 @@ index 0000000..df6683e
 +    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
 +                 trows, n_in, tms * 1e3, gib / tms);
 +    std::fprintf(stderr, "PASS q4k_mv\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/q6k_mv_test.cpp b/engine/vulkan/tests/q6k_mv_test.cpp
+new file mode 100644
+index 0000000..498b43a
+--- /dev/null
++++ b/engine/vulkan/tests/q6k_mv_test.cpp
+@@ -0,0 +1,158 @@
++// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
++// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
++// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
++// deterministic bytes; odd row count exercises the grid tail. Then a
++// 8192x2048 timing shape (the GDN trunk projection size) printed for the
++// ledger - timing is report-only, parity is the gate.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static float f16_to_f32(uint16_t h) {
++    uint32_t sign = (h & 0x8000u) << 16;
++    int exp = (h >> 10) & 0x1f;
++    uint32_t frac = h & 0x3ffu;
++    uint32_t bits;
++    if (exp == 0) {
++        if (frac == 0) bits = sign;
++        else {
++            exp = -14;
++            while (!(frac & 0x400u)) { frac <<= 1; --exp; }
++            frac &= 0x3ffu;
++            bits = sign | ((uint32_t)(exp + 127) << 23) | (frac << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7f800000u | (frac << 13);
++    } else {
++        bits = sign | ((uint32_t)(exp + 112) << 23) | (frac << 13);
++    }
++    float f;
++    std::memcpy(&f, &bits, 4);
++    return f;
++}
++
++
++
++
++
++static float cpu_block_dot(const uint8_t* block, const float* x) {
++    uint16_t db; std::memcpy(&db, block + 208, 2);
++    const float d = f16_to_f32(db);
++    const uint8_t* ql = block;
++    const uint8_t* qh = block + 128;
++    const int8_t* sc = (const int8_t*)(block + 192);
++    double total = 0.0;
++    for (int half = 0; half < 2; ++half) {
++        for (int l = 0; l < 32; ++l) {
++            int is = l / 16;
++            float q1 = (float)(int)((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32.0f;
++            float q2 = (float)(int)((ql[l+32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32.0f;
++            float q3 = (float)(int)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32.0f;
++            float q4 = (float)(int)((ql[l+32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32.0f;
++            int base = half*128 + l;
++            total += (double)(d * sc[is+0] * q1) * x[base];
++            total += (double)(d * sc[is+2] * q2) * x[base+32];
++            total += (double)(d * sc[is+4] * q3) * x[base+64];
++            total += (double)(d * sc[is+6] * q4) * x[base+96];
++        }
++        ql += 64; qh += 32; sc += 8;
++    }
++    return (float)total;
++}
++
++
++
++
++
++static uint32_t rng_state = 0x9e3779b9u;
++static uint8_t rng_byte() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (uint8_t)(rng_state >> 24);
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"q6k_mv.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "q6k_mv");
++
++    const uint32_t n_in = 2048;
++    const uint32_t rows = 37;  // odd: grid tail
++    const uint32_t nb = n_in / 256;
++    std::vector<uint8_t> W((size_t)rows * nb * 210);
++    for (auto& b : W) b = rng_byte();
++    for (size_t blk2 = 0; blk2 < (size_t)rows * nb; ++blk2) {
++        uint8_t* b = &W[blk2 * 210];
++        uint16_t dv = (uint16_t)(0x3800u + (rng_byte() & 0x3F) * 16u);
++        std::memcpy(b + 208, &dv, 2);
++    }
++    std::vector<float> x(n_in);
++    for (uint32_t i = 0; i < n_in; ++i) x[i] = std::sin((float)i * 0.013f) * 0.7f + (float)(i % 7) * 0.01f;
++
++    vk::Buffer bw = ctx.alloc(W.size());
++    vk::Buffer bx = ctx.alloc(x.size() * 4);
++    vk::Buffer by = ctx.alloc(rows * 4);
++    std::memcpy(bw.ptr, W.data(), W.size());
++    std::memcpy(bx.ptr, x.data(), x.size() * 4);
++
++    auto run = [&](uint32_t r) {
++        vk::Dispatch d;
++        d.p = &p;
++        d.args.push_back(vk::Arg::B(bw));
++        d.args.push_back(vk::Arg::B(bx));
++        d.args.push_back(vk::Arg::B(by));
++        d.args.push_back(vk::Arg::V(n_in));
++        d.args.push_back(vk::Arg::V(r));
++        d.grid[0] = (r + 255) / 256;
++        d.tg[0] = 256;
++        return ctx.run({d});
++    };
++    double ms = run(rows);
++
++    const float* y = by.as<float>();
++    int bad = 0;
++    double max_rel = 0.0;
++    for (uint32_t r = 0; r < rows; ++r) {
++        double want = 0.0;
++        for (uint32_t b = 0; b < nb; ++b)
++            want += cpu_block_dot(&W[((size_t)r * nb + b) * 210], &x[b * 256]);
++        double got = y[r];
++        if (!std::isfinite(got) || !std::isfinite(want)) { std::fprintf(stderr, "nonfinite row %u\n", r); ++bad; }
++        double rel = std::fabs(got - want) / (std::fabs(want) + 1e-3);
++        if (rel > max_rel) max_rel = rel;
++        if (rel > 1e-3 && ++bad < 5)
++            std::fprintf(stderr, "row %u: got %g want %g rel %g\n", r, got, want, rel);
++    }
++    std::fprintf(stderr, "parity: rows=%u n_in=%u max_rel=%.3g gpu=%.3fms bad=%d\n",
++                 rows, n_in, max_rel, ms * 1e3, bad);
++    if (bad) return 1;
++
++    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
++    const uint32_t trows = 8192;
++    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 210);
++    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 210);
++    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
++    vk::Buffer ty = ctx.alloc(trows * 4);
++    vk::Dispatch d;
++    d.p = &p;
++    d.args.push_back(vk::Arg::B(tw));
++    d.args.push_back(vk::Arg::B(bx));
++    d.args.push_back(vk::Arg::B(ty));
++    d.args.push_back(vk::Arg::V(n_in));
++    d.args.push_back(vk::Arg::V(trows));
++    d.grid[0] = (trows + 255) / 256;
++    d.tg[0] = 256;
++    double tms = 0.0;
++    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
++    double gib = (double)trows * nb * 210 / (1024.0 * 1024 * 1024);
++    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
++                 trows, n_in, tms * 1e3, gib / tms);
++    std::fprintf(stderr, "PASS q6k_mv\n");
 +    return 0;
 +}
 diff --git a/tools/squant/make_fixture11.py b/tools/squant/make_fixture11.py
