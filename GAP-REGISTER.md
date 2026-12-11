@@ -4126,3 +4126,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Post #76 RowPool + #77 wrap thread + #78 stamps: bench512 x3 fp golden dcdceeecad81cc8c, serve x2 canonical tokens, no hangs/races observed. Static RowPool lifetime + early wrap thread clean across runs.
 - Warm accounting (clean run): exec ~0.1 + manifest 0.34 (build overlapped w/ ctx) + load 0.85 + runner init 0.14 + teardown 0.28 (vcache+pool+device 0.25 floor). External wall variance is system-load noise, not internal segments.
 - Thread-cap experiment (STRATA_INGEST_THREADS) does not reach the expert loop (default_transcode_threads) -- noted, no change (stamps identical).
+
+## 2026-12-10 WAKEUP #80: PP21 profile + DSpark battery recovered
+- Forced REG+DNSH at prompt-len 21: prefill 60.1 vs 60.3 ppts wash, fp identical (b995f5648658964d gen4). M<32 gate stands.
+- PP21+gen4 TIME_GRAPH (502ms GPU): gu_situ 146.5ms n=428, dn 105.6, bf16_mm 79.7, f32_mm 60.3, bf16_mv1 48.2 -- small-M memory-bound floor, same class as decode ceiling.
+- DSpark battery: /tmp/dspark_per.py was lost at #55 harness prune; /tmp/dspark_per_ab.py survived. Ran: IDENTICAL True, acceptance 40/41, decode 2377->1200ms (~2x). Copied to canonical /tmp/dspark_per.py. Spec path verified current.
