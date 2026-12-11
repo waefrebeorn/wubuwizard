@@ -4890,17 +4890,15 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..19f0ba4 100644
+index 6707c27..aaaf75c 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,48 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,46 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
 +add_executable(f32_mv_test tests/f32_mv_test.cpp)
 +target_link_libraries(f32_mv_test vk_rt)
-+add_executable(iq2xxs_mv_t512_test tests/iq2xxs_mv_t512_test.cpp)
-+target_link_libraries(iq2xxs_mv_t512_test vk_rt)
 +add_executable(q4k_mv_test tests/q4k_mv_test.cpp)
 +target_link_libraries(q4k_mv_test PRIVATE vk_rt)
 +add_executable(iq2xxs_mv_test tests/iq2xxs_mv_test.cpp)
@@ -11564,10 +11562,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..5a38717
+index 0000000..db05ef1
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,530 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -11668,24 +11666,6 @@ index 0000000..5a38717
 +    run1(d);
 +}
 +
-+void Runner::gemv_b(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
-+                    uint32_t n_in, uint32_t rows_per, uint32_t estr, uint32_t xstride) {
-+    const char* nm = nullptr;
-+    switch (type) {
-+        case 16: nm = "iq2xxs_mv"; break;
-+        case 17: nm = "iq2xs_mv"; break;
-+        case 22: nm = "iq2s_mv"; break;
-+        case 18: nm = "iq3xxs_mv"; break;
-+        default: std::fprintf(stderr, "runner: no batched GEMV for type %u\n", type); return;
-+    }
-+    vk::Dispatch d; d.p = &pipe[nm];
-+    const uint32_t rows = rows_per * KUSE;
-+    d.args = {vk::Arg::B(W), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows),
-+              vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per)};
-+    d.grid[0] = (type == 16 || type == 17 || type == 22 || type == 18) ? (rows + 15) / 16 : (rows + 7) / 8; d.tg[0] = 256;
-+    run1(d);
-+}
-+
 +void Runner::hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head) {
 +    {   // xn = rmsnorm(streams) * gamma
 +        if (std::getenv("Q4RUN_TRACE")) {
@@ -11772,21 +11752,10 @@ index 0000000..5a38717
 +    }
 +    std::memset(ple_hist.ptr, 0, 9 * HID * 4);
 +    for (auto& t : model.tensors) if (is_expert3d(t.name)) maxexp = std::max(maxexp, (size_t)t.nbytes);
-+    {   // batched staging buffers: KUSE expert slices per kind, sized to worst layer
-+        size_t need_g = 0, need_u = 0, need_d = 0;
-+        for (int il = 0; il < nlay; ++il) {
-+            const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_exps.weight"));
-+            const q4gguf::Tensor* tu = T(blk(il, "ffn_up_exps.weight"));
-+            const q4gguf::Tensor* td = T(blk(il, "ffn_down_exps.weight"));
-+            if (tg) need_g = std::max(need_g, (size_t)KUSE * tg->nbytes / NEXP);
-+            if (tu) need_u = std::max(need_u, (size_t)KUSE * tu->nbytes / NEXP);
-+            if (td) need_d = std::max(need_d, (size_t)KUSE * td->nbytes / NEXP);
-+        }
-+        exp_g = ctx.alloc(need_g); exp_u = ctx.alloc(need_u); exp_dnb = ctx.alloc(need_d);
-+    }
-+    {   // resident expert pool: default 2048 MiB, Q4RUN_POOL_MIB=0 disables
++    {   // resident expert pool (only expert path): default 2048 MiB, Q4RUN_POOL_MIB sizes it
 +        const char* pm = std::getenv("Q4RUN_POOL_MIB");
 +        size_t budget = pm ? ((size_t)std::atoll(pm) << 20) : ((size_t)2048 << 20);
++        if (!budget) budget = (size_t)2048 << 20;  // Q4RUN_POOL_MIB=0 means default: pool is the only expert path
 +        if (budget) {
 +            size_t mg = 0, mu = 0, md = 0;
 +            for (int il = 0; il < nlay; ++il) {
@@ -12029,8 +11998,7 @@ index 0000000..5a38717
 +                         ebd = (size_t)td_all->nbytes / NEXP;
 +            auto t0 = std::chrono::steady_clock::now();
 +            uint32_t slots[KUSE];
-+            if (pool_cap) {
-+                // Resident pool: per-expert GEMV with slot offset binds.
++            {   // Resident pool: per-expert GEMV with slot offset binds.
 +                // Route sync above drained the GPU, so slot reuse is safe.
 +                // Two passes: gu/up first (dn must wait for batched silu_mul).
 +                for (uint32_t s = 0; s < KUSE; ++s) {
@@ -12064,30 +12032,13 @@ index 0000000..5a38717
 +                    gemv(pool_g, mixed, eg, tg_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebg, 0, (size_t)s * FF * 4);
 +                    gemv(pool_u, mixed, eu, tu_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebu, 0, (size_t)s * FF * 4);
 +                }
-+            } else {
-+                for (uint32_t s = 0; s < KUSE; ++s) {
-+                    const uint32_t e = eidx[s] % NEXP;
-+                    std::memcpy((uint8_t*)exp_g.ptr + (size_t)s * ebg,
-+                                (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
-+                    std::memcpy((uint8_t*)exp_u.ptr + (size_t)s * ebu,
-+                                (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
-+                    std::memcpy((uint8_t*)exp_dnb.ptr + (size_t)s * ebd,
-+                                (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
-+                }
 +            }
 +            if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-+            if (!pool_cap) {
-+                gemv_b(exp_g, mixed, eg, tg_all->type, NE, FF, (uint32_t)ebg, 0);
-+                gemv_b(exp_u, mixed, eu, tu_all->type, NE, FF, (uint32_t)ebu, 0);
-+            }
 +            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
 +                d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
 +                d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
-+            if (!pool_cap) gemv_b(exp_dnb, eg, edn, td_all->type, FF, NE, (uint32_t)ebd, FF);
-+            else {
-+                for (uint32_t s = 0; s < KUSE; ++s)
-+                    gemv(pool_dn, eg, edn, td_all->type, FF, NE, 1.0f, (size_t)slots[s] * pool_ebd, (size_t)s * FF * 4, (size_t)s * NE * 4);
-+            }
++            for (uint32_t s = 0; s < KUSE; ++s)
++                gemv(pool_dn, eg, edn, td_all->type, FF, NE, 1.0f, (size_t)slots[s] * pool_ebd, (size_t)s * FF * 4, (size_t)s * NE * 4);
 +            {   vk::Dispatch d; d.p = &pipe["wacc"];
 +                d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
 +                d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
@@ -12124,8 +12075,8 @@ index 0000000..5a38717
 +        for (auto& kv : prof_seg)
 +            std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
 +                         (unsigned long long)kv.second.second);
-+        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs wait=%.2fs pool hits=%llu miss=%llu\n",
-+                     prof_stage_s, prof_rec_s, prof_wait_s,
++        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs sub=%.2fs wait=%.2fs pool hits=%llu miss=%llu\n",
++                     prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s,
 +                     (unsigned long long)pool_hits, (unsigned long long)pool_miss);
 +    }
 +    if (nlay != 40) return -1;
@@ -12147,10 +12098,10 @@ index 0000000..5a38717
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..485ea80
+index 0000000..d29832f
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,99 @@
 +// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
 +// per-token expert staging from mmap, sequential tape of the gated q4
 +// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
@@ -12190,8 +12141,7 @@ index 0000000..485ea80
 +    vk::Buffer qg, qq, gtbuf, kbuf, vbuf, attnout;
 +    vk::Buffer logits, idxbuf, wselbuf, eg, eu, edn, sgbuf, idbuf, emb1;
 +    vk::Buffer ple_emb, ple_key, ple_val, ple_kn, ple_qn, ple_gated, ple_nrm, ple_gate4, ple_hist;
-+    vk::Buffer exp_g, exp_u, exp_dnb;  // batched expert staging [KUSE][expert bytes] per kind
-+    // Resident expert pool (Q4RUN_POOL_MIB>0): LRU slots across all layers,
++    // Resident expert pool (only expert path; Q4RUN_POOL_MIB sizes it): LRU slots across all layers,
 +    // per-kind arrays [cap][kind expert bytes]. Key = layer*256+expert.
 +    vk::Buffer pool_g, pool_u, pool_dn;
 +    size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
@@ -12214,19 +12164,18 @@ index 0000000..485ea80
 +    void gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
 +              uint32_t type, uint32_t n_in, uint32_t rows, float scale = 1.0f, size_t woff = 0,
 +              size_t xoff = 0, size_t yoff = 0);
-+    // Batched expert GEMV: KUSE experts in one dispatch (W slices at estr,
-+    // X rows at xstride). rows_per = rows of one expert.
-+    void gemv_b(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
-+                uint32_t n_in, uint32_t rows_per, uint32_t estr, uint32_t xstride);
 +    void hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head);
 +    void run1(vk::Dispatch& d) { tape.push_back(d); }
 +    void flush() {
 +        if (tape.empty()) return;
 +        auto t0 = std::chrono::steady_clock::now();
 +        vk::Context::Recorded r = ctx.record_graph(tape);
++        auto t1 = std::chrono::steady_clock::now();
 +        ctx.submit(r);
-+        if (std::getenv("Q4RUN_PROFILE"))
-+            prof_rec_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++        if (std::getenv("Q4RUN_PROFILE")) {
++            prof_rec_s += std::chrono::duration<double>(t1 - t0).count();
++            prof_sub_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
++        }
 +        pending.push_back({r, cur_seg.empty() ? "other" : cur_seg, (uint64_t)tape.size()});
 +        tape.clear();
 +    }
@@ -12248,12 +12197,12 @@ index 0000000..485ea80
 +    std::string cur_seg;
 +    std::map<std::string, std::pair<double, uint64_t>> prof_seg;
 +    double prof_run_s = 0.0; uint64_t prof_nd = 0; double prof_stage_s = 0.0;
-+    double prof_rec_s = 0.0, prof_wait_s = 0.0;
++    double prof_rec_s = 0.0, prof_wait_s = 0.0, prof_sub_s = 0.0;
 +};
 +
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..523d87f 100644
+index 73e1762..8296ef6 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
 @@ -16,6 +16,8 @@
@@ -12307,7 +12256,15 @@ index 73e1762..523d87f 100644
      uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
      uint32_t device_local_host_visible_type = UINT32_MAX;
      uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
-@@ -161,7 +184,84 @@ static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
+@@ -121,6 +144,7 @@ struct Context::Impl {
+     size_t dset_pool_at = 0;      // pool the next set comes from
+     uint32_t dset_pool_left = 0;  // sets left in dset_pools[dset_pool_at]
+     int tapes_in_flight = 0;      // submitted, not yet waited
++    std::vector<VkFence> fence_pool;  // recycled submit fences (create/destroy per submit measured ~450us on NVIDIA)
+     uint64_t bind_epoch = 0;      // bumped by every descriptor-cache drop; stales recorded tapes
+ };
+ 
+@@ -161,7 +185,84 @@ static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
      return s;
  }
  
@@ -12392,7 +12349,7 @@ index 73e1762..523d87f 100644
      Impl& i = *impl_;
      VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
      app.pApplicationName = "strata";
-@@ -170,9 +270,11 @@ Context::Context() : impl_(new Impl) {
+@@ -170,9 +271,11 @@ Context::Context() : impl_(new Impl) {
      VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
      ici.pApplicationInfo = &app;
      vk_check(vkCreateInstance(&ici, nullptr, &i.inst), "vkCreateInstance");
@@ -12404,7 +12361,7 @@ index 73e1762..523d87f 100644
      if (!n_phys) fatal("vkEnumeratePhysicalDevices", "no Vulkan devices");
      std::vector<VkPhysicalDevice> phys(n_phys);
      vkEnumeratePhysicalDevices(i.inst, &n_phys, phys.data());
-@@ -238,6 +340,23 @@ Context::Context() : impl_(new Impl) {
+@@ -238,6 +341,23 @@ Context::Context() : impl_(new Impl) {
      for (uint32_t q = 0; q < n_qf; ++q)
          if (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT) { i.qfamily = q; break; }
      qci.queueFamilyIndex = i.qfamily;
@@ -12428,7 +12385,7 @@ index 73e1762..523d87f 100644
  
      const char* dev_exts[] = {
  #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
-@@ -254,8 +373,8 @@ Context::Context() : impl_(new Impl) {
+@@ -254,8 +374,8 @@ Context::Context() : impl_(new Impl) {
  #endif
      };
      VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -12439,7 +12396,7 @@ index 73e1762..523d87f 100644
      std::vector<const char*> have_exts;
      bool budget_ext = false;
      {
-@@ -300,6 +419,12 @@ Context::Context() : impl_(new Impl) {
+@@ -300,6 +420,12 @@ Context::Context() : impl_(new Impl) {
      bool ssc_ext = false;
      for (const char* h : have_exts) ssc_ext = ssc_ext || std::strcmp(h, "VK_EXT_subgroup_size_control") == 0;
      if (ssc_ext) { sscf.pNext = f2.pNext; f2.pNext = &sscf; }
@@ -12452,7 +12409,7 @@ index 73e1762..523d87f 100644
      vkGetPhysicalDeviceFeatures2(i.phys, &f2);
      // The chain now holds every feature the device offers and is enabled as is
      // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
-@@ -333,6 +458,7 @@ Context::Context() : impl_(new Impl) {
+@@ -333,6 +459,7 @@ Context::Context() : impl_(new Impl) {
      defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
          i.coopmat = cm.cooperativeMatrix == VK_TRUE;
  #endif
@@ -12460,7 +12417,7 @@ index 73e1762..523d87f 100644
          VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh{
              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
          VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-@@ -346,6 +472,9 @@ Context::Context() : impl_(new Impl) {
+@@ -346,6 +473,9 @@ Context::Context() : impl_(new Impl) {
          fprintf(stderr, "strata-vk: subgroupSizeControl=%u fullSubgroups=%u (env STRATA_VK_W32)\n",
                  (unsigned)i.sg_size_control, (unsigned)i.full_subgroups);
      }
@@ -12470,7 +12427,7 @@ index 73e1762..523d87f 100644
      i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
      i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
      i.heap_reserve.assign(i.mem_props.memoryHeapCount, 0);
-@@ -421,20 +550,40 @@ Context::Context() : impl_(new Impl) {
+@@ -421,20 +551,40 @@ Context::Context() : impl_(new Impl) {
      pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
      pci.queueFamilyIndex = i.qfamily;
      vk_check(vkCreateCommandPool(i.dev, &pci, nullptr, &i.pool), "vkCreateCommandPool");
@@ -12514,7 +12471,7 @@ index 73e1762..523d87f 100644
          for (auto* b : impl_->bufs) {
              vkDestroyBuffer(impl_->dev, b->buf, nullptr);
              if (b->mem && !b->pool_sub) vkFreeMemory(impl_->dev, b->mem, nullptr);
-@@ -443,14 +592,17 @@ Context::~Context() {
+@@ -443,14 +593,17 @@ Context::~Context() {
              delete b;
          }
          if (impl_->spill_pools.size()) {
@@ -12532,7 +12489,7 @@ index 73e1762..523d87f 100644
      }
      if (impl_->inst) vkDestroyInstance(impl_->inst, nullptr);
      delete impl_;
-@@ -458,6 +610,7 @@ Context::~Context() {
+@@ -458,6 +611,7 @@ Context::~Context() {
  
  std::string Context::device_name() const { return impl_->props.deviceName; }
  bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
@@ -12540,7 +12497,7 @@ index 73e1762..523d87f 100644
  int Context::gpu_core_count() const { return 0; }  // vendor-specific; fill per-device
  uint64_t Context::physical_memory_bytes() const {
      return (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
-@@ -503,11 +656,27 @@ uint64_t Context::vram_free() const {
+@@ -503,11 +657,27 @@ uint64_t Context::vram_free() const {
      return best;
  }
  
@@ -12569,7 +12526,7 @@ index 73e1762..523d87f 100644
      auto avail = [&](uint32_t t) -> VkDeviceSize {
          uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
          VkDeviceSize b = (h < i.heap_budget.size() && i.heap_budget[h])
-@@ -521,8 +690,12 @@ static uint32_t pick_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need) {
+@@ -521,8 +691,12 @@ static uint32_t pick_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need) {
      auto allowed = [&](uint32_t t) {
          return t != UINT32_MAX && ((type_bits >> t) & 1u) && avail(t) >= need;
      };
@@ -12583,7 +12540,7 @@ index 73e1762..523d87f 100644
      uint32_t best = UINT32_MAX;
      for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
          VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
-@@ -740,7 +913,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -740,7 +914,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
          uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
          if (h < i.heap_budget.size() &&
              req.size > i.heap_budget[h] - i.heap_used[h])
@@ -12592,7 +12549,7 @@ index 73e1762..523d87f 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && !i.host_import_broken &&
          i.get_mem_host_ptr_props &&
-@@ -933,7 +1106,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -933,7 +1107,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  vkGetBufferMemoryRequirements(i.dev, pb->buf, &preq);
                  uint32_t pt = UINT32_MAX;
                  bool pbound_ = false;
@@ -12602,7 +12559,7 @@ index 73e1762..523d87f 100644
                      pt = pick_mem_type(i, preq.memoryTypeBits, preq.size);
                      if (pt != UINT32_MAX) {
                          VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-@@ -954,11 +1129,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -954,11 +1130,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                              pbound_ = true;
                              break;
                          }
@@ -12627,7 +12584,7 @@ index 73e1762..523d87f 100644
                      drain.refuse();
                      if (drain.expired())
                          break;
-@@ -990,6 +1178,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -990,6 +1179,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  r2.chunks->push_back(pb);
              }
              if (pieces_ok && r2.chunks->size() == (size_t)n_pieces) {
@@ -12641,7 +12598,7 @@ index 73e1762..523d87f 100644
                  // Committed progress only: a kept tier clears the drain
                  // window. Rolled-back tiers above never touch it, so the
                  // 120 s budget bounds the whole call tree.
-@@ -1082,6 +1277,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1082,6 +1278,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  return r;
              }
          }
@@ -12661,7 +12618,7 @@ index 73e1762..523d87f 100644
          fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type with a big enough heap");
      }
      vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
-@@ -1099,10 +1307,201 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1099,10 +1308,201 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
      return r;
  }
  
@@ -12863,7 +12820,7 @@ index 73e1762..523d87f 100644
  Buffer Context::alloc_device(size_t bytes, bool vram_only) {
      Impl& i = *impl_;
      if (!has_pure_device_local(i)) return vram_only ? Buffer{} : alloc(bytes);
-@@ -1140,7 +1539,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1140,7 +1540,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
          if (hidx < i.heap_budget.size() &&
              req.size > i.heap_budget[hidx] - i.heap_used[hidx])
@@ -12872,7 +12829,7 @@ index 73e1762..523d87f 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && vram_only) {
          vkDestroyBuffer(i.dev, b->buf, nullptr);
-@@ -1211,26 +1610,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1211,26 +1611,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
                  }
                  if (pool_ok) continue;
              }
@@ -12924,7 +12881,7 @@ index 73e1762..523d87f 100644
                  if (ch < i.heap_used.size()) i.heap_used[ch] += creq.size;
              }
              subs.push_back(cb);
-@@ -1300,8 +1712,11 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1300,8 +1713,11 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
          if (hidx < i.heap_used.size()) i.heap_used[hidx] += req.size;
      }
@@ -12938,7 +12895,7 @@ index 73e1762..523d87f 100644
          VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
          cai.commandPool = i.pool;
          cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-@@ -1323,6 +1738,22 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1323,6 +1739,22 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          vk_check(vkWaitForFences(i.dev, 1, &f, VK_TRUE, UINT64_MAX), "alloc_device wait");
          vkDestroyFence(i.dev, f, nullptr);
          vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
@@ -12961,7 +12918,7 @@ index 73e1762..523d87f 100644
      }
      i.bufs.push_back(b);
      allocated_ += bytes;
-@@ -1346,7 +1777,25 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
+@@ -1346,7 +1778,25 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
      // On small-BAR dGPUs the host-import path device-losts ANV (latching the
      // device dead), so prefer the DEVICE_LOCAL staged upload whenever a pure
      // DEVICE_LOCAL heap exists and the wrap is big enough to matter.
@@ -12988,7 +12945,7 @@ index 73e1762..523d87f 100644
      if (aligned && i.get_mem_host_ptr_props && !i.host_import_broken && !dl_first) {
          // VK_EXT_external_memory_host zero-copy import.
          const uint64_t span = (max_span && (size_t)max_span < bytes) ? (size_t)max_span : bytes;
-@@ -1462,14 +1911,28 @@ staged:
+@@ -1462,14 +1912,28 @@ staged:
              r.chunks = std::make_shared<std::vector<void*>>();
              r.stride = cap;
  
@@ -13018,7 +12975,7 @@ index 73e1762..523d87f 100644
              };
              bool ok = true;
              bool retry_smaller = false;
-@@ -1523,7 +1986,12 @@ staged:
+@@ -1523,7 +1987,12 @@ staged:
                      // stack is impossible (>2 GiB single GTT BO, RADV
                      // GFX1201) and aborted the load 2 runs in 8.
                      if (host_from_off == ~0ull) host_from_off = coff;
@@ -13032,7 +12989,7 @@ index 73e1762..523d87f 100644
                      if (t == UINT32_MAX) {
                          // GTT full for this piece too: shrink the grid; the
                          // marker keeps the overflow on the host side.
-@@ -1607,7 +2075,7 @@ staged:
+@@ -1607,7 +2076,7 @@ staged:
                      vk_check(vkMapMemory(i.dev, b->mem, 0, clen, 0, &b->mapped),
                               "vkMapMemory");
                      std::memcpy(b->mapped, cp, clen);
@@ -13041,7 +12998,7 @@ index 73e1762..523d87f 100644
                      impl_->bufs.push_back(b);
                      r.chunks->push_back(b);
                      continue;
-@@ -1705,7 +2173,14 @@ staged:
+@@ -1705,7 +2174,14 @@ staged:
                      }
                  }
                  if (!staging.handle) {
@@ -13057,7 +13014,7 @@ index 73e1762..523d87f 100644
                      VkCommandBufferAllocateInfo cai{
                          VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
                      cai.commandPool = i.pool;
-@@ -1716,30 +2191,63 @@ staged:
+@@ -1716,30 +2192,63 @@ staged:
                      VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
                      vk_check(vkCreateFence(i.dev, &fci, nullptr, &ufence),
                               "vkCreateFence");
@@ -13140,7 +13097,7 @@ index 73e1762..523d87f 100644
                  }
                  top->subs.push_back(b);
                  impl_->bufs.push_back(b);
-@@ -1816,6 +2324,8 @@ size_t Buffer::span_at(size_t off) const {
+@@ -1816,6 +2325,8 @@ size_t Buffer::span_at(size_t off) const {
          if (idx >= chunks->size()) idx = chunks->size() - 1;
          b = (const BufferImpl*)(*chunks)[idx];
          local = off - idx * stride;
@@ -13149,7 +13106,7 @@ index 73e1762..523d87f 100644
      }
      return b && b->size > local ? b->size - local : 0;
  }
-@@ -1860,7 +2370,11 @@ void Context::free(Buffer& b) {
+@@ -1860,7 +2371,11 @@ void Context::free(Buffer& b) {
  }
  
  void Context::transfer(const std::vector<Transfer>& ops) {
@@ -13161,7 +13118,7 @@ index 73e1762..523d87f 100644
      std::vector<const Transfer*> gpu;
      size_t staged = 0;
      for (const Transfer& t : ops) {
-@@ -1881,7 +2395,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1881,7 +2396,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      if (gpu.empty()) return;
  
      const bool own_stage = staged > xfer_stage_.bytes;
@@ -13180,7 +13137,7 @@ index 73e1762..523d87f 100644
      // Chunked buffers (host mirror, split wrap) are one VkBuffer per piece; walk
      // [off, off+n) piece by piece with the same index rule as run_graph's resolve.
      auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
-@@ -1892,6 +2416,8 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1892,6 +2417,8 @@ void Context::transfer(const std::vector<Transfer>& ops) {
              if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
              bi = (const BufferImpl*)(*b->chunks)[idx];
              local = off - idx * b->stride;
@@ -13189,7 +13146,7 @@ index 73e1762..523d87f 100644
          }
          vb = bi->buf;
          return bi->size > local ? (size_t)(bi->size - local) : 0;
-@@ -1982,7 +2508,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1982,7 +2509,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      si.commandBufferCount = 1;
      si.pCommandBuffers = &cb;
      vk_check(vkQueueSubmit(i.queue, 1, &si, f), "transfer submit");
@@ -13199,7 +13156,7 @@ index 73e1762..523d87f 100644
      vkDestroyFence(i.dev, f, nullptr);
      vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
      at = 0;
-@@ -1990,14 +2518,158 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1990,14 +2519,158 @@ void Context::transfer(const std::vector<Transfer>& ops) {
          if (t->kind == Transfer::Read) stage_rw(false, at, t->host_dst, t->n);
          if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
      }
@@ -13360,7 +13317,7 @@ index 73e1762..523d87f 100644
  }
  
  int Context::compile(const std::vector<std::string>& files, const std::string& prelude,
-@@ -2285,7 +2957,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
+@@ -2285,7 +2958,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
              ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
      }
      ci.layout = p->layout;
@@ -13369,7 +13326,7 @@ index 73e1762..523d87f 100644
               "vkCreateComputePipelines");
      Pipeline r; r.handle = p; r.name = fn;
      r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;
-@@ -2311,6 +2983,42 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
+@@ -2311,6 +2984,42 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
  }
  
  double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
@@ -13412,7 +13369,7 @@ index 73e1762..523d87f 100644
      Recorded r = record_graph(ds, count);
      submit(r);
      return wait(r);
-@@ -2332,6 +3040,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2332,6 +3041,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
      vkBeginCommandBuffer(cb, &bi);
  
@@ -13427,7 +13384,7 @@ index 73e1762..523d87f 100644
      // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
      // plus a COMPUTE_SHADER stamp after each; durations attribute to the
      // pipeline name after the fence.
-@@ -2365,6 +3081,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2365,6 +3082,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
              fatal("run_graph", "dispatch of unbound pipeline: " +
                                (d.p ? d.p->name : std::string("(null)")));
          require_fit(d);
@@ -13439,7 +13396,7 @@ index 73e1762..523d87f 100644
          PipelineImpl* p = (PipelineImpl*)d.p->handle;
          if (d.barrier && k) {
              VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-@@ -2394,7 +3115,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2394,7 +3116,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          auto resolve = [](const Buffer* b, size_t off,
                            const BufferImpl*& impl, VkDeviceSize& local) {
              impl = (const BufferImpl*)b->handle;
@@ -13448,7 +13405,7 @@ index 73e1762..523d87f 100644
              if (b->chunks && !b->chunks->empty()) {
                  size_t idx = b->stride ? off / b->stride : 0;
                  if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
-@@ -2473,13 +3194,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2473,13 +3195,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
                  key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
              }
              key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
@@ -13474,7 +13431,7 @@ index 73e1762..523d87f 100644
              vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                      &dset, 0, nullptr);
          }
-@@ -2493,14 +3221,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2493,14 +3222,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          if (filltest) {
              for (const Arg& a : d.args)
                  if (a.buf) {
@@ -13502,7 +13459,22 @@ index 73e1762..523d87f 100644
          else
              vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
          // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
-@@ -2538,10 +3275,57 @@ void Context::submit(Recorded& r) {
+@@ -2525,9 +3263,12 @@ void Context::submit(Recorded& r) {
+     if (!r.cb) return;
+     if (!fresh(r)) fatal("submit", "tape is stale: a buffer was freed after it was recorded");
+     Impl& i = *impl_;
+-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+     VkFence fence;
+-    vk_check(vkCreateFence(i.dev, &fci, nullptr, &fence), "vkCreateFence");
++    if (!i.fence_pool.empty()) { fence = i.fence_pool.back(); i.fence_pool.pop_back(); }
++    else {
++        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++        vk_check(vkCreateFence(i.dev, &fci, nullptr, &fence), "vkCreateFence");
++    }
+     VkCommandBuffer cb = (VkCommandBuffer)r.cb;
+     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+     si.commandBufferCount = 1;
+@@ -2538,10 +3279,57 @@ void Context::submit(Recorded& r) {
      ++i.tapes_in_flight;
  }
  
@@ -13562,7 +13534,7 @@ index 73e1762..523d87f 100644
      vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
      --i.tapes_in_flight;
      const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
-@@ -2552,9 +3336,13 @@ double Context::wait(Recorded& r) {
+@@ -2552,17 +3340,48 @@ double Context::wait(Recorded& r) {
                                ts.size() * sizeof(uint64_t), ts.data(),
                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
          const double period = i.props.limits.timestampPeriod;
@@ -13576,8 +13548,11 @@ index 73e1762..523d87f 100644
 +                fprintf(stderr, "[slowdbg] k=%zu %s %.1f ms\n", k, r.names[k].c_str(), ns / 1e6);
          }
      }
-     vkDestroyFence(i.dev, fence, nullptr);
-@@ -2563,6 +3351,31 @@ double Context::wait(Recorded& r) {
+-    vkDestroyFence(i.dev, fence, nullptr);
++    vkResetFences(i.dev, 1, &fence);
++    i.fence_pool.push_back(fence);
+     r.fence = nullptr;
+     discard(r);
      return gpu;
  }
  
@@ -13601,7 +13576,8 @@ index 73e1762..523d87f 100644
 +            g_dispatch_n[r.names[k]] += 1;
 +        }
 +    }
-+    vkDestroyFence(i.dev, fence, nullptr);
++    vkResetFences(i.dev, 1, &fence);
++    i.fence_pool.push_back(fence);
 +    r.fence = nullptr;
 +    return gpu;
 +}
@@ -14952,11 +14928,11 @@ index 0000000..d53ba60
 +    std::fprintf(stderr, "PASS iq2xs_mv\n");
 +    return 0;
 +}
-diff --git a/engine/vulkan/tests/iq2xxs_mv_t512_test.cpp b/engine/vulkan/tests/iq2xxs_mv_t512_test.cpp
+diff --git a/engine/vulkan/tests/iq2xxs_mv_test.cpp b/engine/vulkan/tests/iq2xxs_mv_test.cpp
 new file mode 100644
-index 0000000..8ea73c3
+index 0000000..93972d6
 --- /dev/null
-+++ b/engine/vulkan/tests/iq2xxs_mv_t512_test.cpp
++++ b/engine/vulkan/tests/iq2xxs_mv_test.cpp
 @@ -0,0 +1,232 @@
 +// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
 +// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
@@ -15168,7 +15144,7 @@ index 0000000..8ea73c3
 +    const uint32_t trows = 512, nexp = 8, ttrows = trows * nexp;
 +    vk::Buffer tw = ctx.alloc_device((size_t)ttrows * nb * 66);
 +    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)ttrows * nb * 66);
-+    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
++    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});
 +    vk::Buffer ty = ctx.alloc(ttrows * 4);
 +    vk::Dispatch d;
 +    d.p = &p;
@@ -15182,248 +15158,11 @@ index 0000000..8ea73c3
 +    d.args.push_back(vk::Arg::V(trows));
 +    d.grid[0] = (ttrows + 15) / 16;
 +    d.tg[0] = 256;
-+    double tms = 0.0;
-+    { std::vector<vk::Dispatch> tape(100, d); tms = ctx.run_graph(tape) / 100.0; }
++    std::vector<vk::Dispatch> tape(100, d);
++    double tms = ctx.run_graph(tape) / 100.0;
 +    double gib = (double)ttrows * nb * 66 / (1024.0 * 1024 * 1024);
-+    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
-+                 trows, n_in, tms * 1e3, gib / tms);
-+    std::fprintf(stderr, "PASS iq2xxs_mv\n");
-+    return 0;
-+}
-diff --git a/engine/vulkan/tests/iq2xxs_mv_test.cpp b/engine/vulkan/tests/iq2xxs_mv_test.cpp
-new file mode 100644
-index 0000000..815abca
---- /dev/null
-+++ b/engine/vulkan/tests/iq2xxs_mv_test.cpp
-@@ -0,0 +1,231 @@
-+// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
-+// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
-+// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
-+// deterministic bytes; odd row count exercises the grid tail. Then a
-+// 8192x2048 timing shape (the GDN trunk projection size) printed for the
-+// ledger - timing is report-only, parity is the gate.
-+// Exit 0 = PASS.
-+#include "../src/vk_rt.h"
-+
-+#include <cmath>
-+#include <cstdint>
-+#include <cstdio>
-+#include <cstring>
-+#include <vector>
-+
-+static float f16_to_f32(uint16_t h) {
-+    uint32_t sign = (h & 0x8000u) << 16;
-+    int exp = (h >> 10) & 0x1f;
-+    uint32_t frac = h & 0x3ffu;
-+    uint32_t bits;
-+    if (exp == 0) {
-+        if (frac == 0) bits = sign;
-+        else {
-+            exp = -14;
-+            while (!(frac & 0x400u)) { frac <<= 1; --exp; }
-+            frac &= 0x3ffu;
-+            bits = sign | ((uint32_t)(exp + 127) << 23) | (frac << 13);
-+        }
-+    } else if (exp == 31) {
-+        bits = sign | 0x7f800000u | (frac << 13);
-+    } else {
-+        bits = sign | ((uint32_t)(exp + 112) << 23) | (frac << 13);
-+    }
-+    float f;
-+    std::memcpy(&f, &bits, 4);
-+    return f;
-+}
-+
-+
-+static const uint64_t IQ2XXS_GRID[256] = {
-+0x0808080808080808,0x080808080808082b,0x0808080808081919,0x0808080808082b08,
-+0x0808080808082b2b,0x0808080808190819,0x0808080808191908,0x08080808082b0808,
-+0x08080808082b082b,0x08080808082b2b08,0x08080808082b2b2b,0x0808080819080819,
-+0x0808080819081908,0x0808080819190808,0x0808080819192b08,0x08080808192b0819,
-+0x08080808192b1908,0x080808082b080808,0x080808082b08082b,0x080808082b082b2b,
-+0x080808082b2b082b,0x0808081908080819,0x0808081908081908,0x0808081908190808,
-+0x0808081908191919,0x0808081919080808,0x080808192b081908,0x080808192b192b08,
-+0x0808082b08080808,0x0808082b0808082b,0x0808082b082b082b,0x0808082b2b08082b,
-+0x0808190808080819,0x0808190808081908,0x0808190808190808,0x08081908082b0819,
-+0x08081908082b1908,0x0808190819080808,0x080819081908082b,0x0808190819082b08,
-+0x08081908192b0808,0x080819082b080819,0x080819082b081908,0x080819082b190808,
-+0x080819082b2b1908,0x0808191908080808,0x080819190808082b,0x0808191908082b08,
-+0x08081919082b0808,0x080819191908192b,0x08081919192b2b19,0x080819192b080808,
-+0x080819192b190819,0x0808192b08082b19,0x0808192b08190808,0x0808192b19080808,
-+0x0808192b2b081908,0x0808192b2b2b1908,0x08082b0808080808,0x08082b0808081919,
-+0x08082b0808082b08,0x08082b0808191908,0x08082b08082b2b08,0x08082b0819080819,
-+0x08082b0819081908,0x08082b0819190808,0x08082b081919082b,0x08082b082b082b08,
-+0x08082b1908081908,0x08082b1919080808,0x08082b2b0808082b,0x08082b2b08191908,
-+0x0819080808080819,0x0819080808081908,0x0819080808190808,0x08190808082b0819,
-+0x0819080819080808,0x08190808192b0808,0x081908082b081908,0x081908082b190808,
-+0x081908082b191919,0x0819081908080808,0x0819081908082b08,0x08190819082b0808,
-+0x0819081919190808,0x0819081919192b2b,0x081908192b080808,0x0819082b082b1908,
-+0x0819082b19081919,0x0819190808080808,0x0819190808082b08,0x08191908082b0808,
-+0x08191908082b1919,0x0819190819082b19,0x081919082b080808,0x0819191908192b08,
-+0x08191919192b082b,0x0819192b08080808,0x0819192b0819192b,0x08192b0808080819,
-+0x08192b0808081908,0x08192b0808190808,0x08192b0819080808,0x08192b082b080819,
-+0x08192b1908080808,0x08192b1908081919,0x08192b192b2b0808,0x08192b2b19190819,
-+0x082b080808080808,0x082b08080808082b,0x082b080808082b2b,0x082b080819081908,
-+0x082b0808192b0819,0x082b08082b080808,0x082b08082b08082b,0x082b0819082b2b19,
-+0x082b081919082b08,0x082b082b08080808,0x082b082b0808082b,0x082b190808080819,
-+0x082b190808081908,0x082b190808190808,0x082b190819080808,0x082b19081919192b,
-+0x082b191908080808,0x082b191919080819,0x082b1919192b1908,0x082b192b2b190808,
-+0x082b2b0808082b08,0x082b2b08082b0808,0x082b2b082b191908,0x082b2b2b19081908,
-+0x1908080808080819,0x1908080808081908,0x1908080808190808,0x1908080808192b08,
-+0x19080808082b0819,0x19080808082b1908,0x1908080819080808,0x1908080819082b08,
-+0x190808081919192b,0x19080808192b0808,0x190808082b080819,0x190808082b081908,
-+0x190808082b190808,0x1908081908080808,0x19080819082b0808,0x19080819192b0819,
-+0x190808192b080808,0x190808192b081919,0x1908082b08080819,0x1908082b08190808,
-+0x1908082b19082b08,0x1908082b1919192b,0x1908082b192b2b08,0x1908190808080808,
-+0x1908190808082b08,0x19081908082b0808,0x190819082b080808,0x190819082b192b19,
-+0x190819190819082b,0x19081919082b1908,0x1908192b08080808,0x19082b0808080819,
-+0x19082b0808081908,0x19082b0808190808,0x19082b0819080808,0x19082b0819081919,
-+0x19082b1908080808,0x19082b1919192b08,0x19082b19192b0819,0x19082b192b08082b,
-+0x19082b2b19081919,0x19082b2b2b190808,0x1919080808080808,0x1919080808082b08,
-+0x1919080808190819,0x1919080808192b19,0x19190808082b0808,0x191908082b080808,
-+0x191908082b082b08,0x1919081908081908,0x191908191908082b,0x191908192b2b1908,
-+0x1919082b2b190819,0x191919082b190808,0x191919082b19082b,0x1919191908082b2b,
-+0x1919192b08080819,0x1919192b19191908,0x19192b0808080808,0x19192b0808190819,
-+0x19192b0808192b19,0x19192b08192b1908,0x19192b1919080808,0x19192b2b08082b08,
-+0x192b080808081908,0x192b080808190808,0x192b080819080808,0x192b0808192b2b08,
-+0x192b081908080808,0x192b081919191919,0x192b082b08192b08,0x192b082b192b0808,
-+0x192b190808080808,0x192b190808081919,0x192b191908190808,0x192b19190819082b,
-+0x192b19192b081908,0x192b2b081908082b,0x2b08080808080808,0x2b0808080808082b,
-+0x2b08080808082b2b,0x2b08080819080819,0x2b0808082b08082b,0x2b08081908081908,
-+0x2b08081908192b08,0x2b08081919080808,0x2b08082b08190819,0x2b08190808080819,
-+0x2b08190808081908,0x2b08190808190808,0x2b08190808191919,0x2b08190819080808,
-+0x2b081908192b0808,0x2b08191908080808,0x2b0819191908192b,0x2b0819192b191908,
-+0x2b08192b08082b19,0x2b08192b19080808,0x2b08192b192b0808,0x2b082b080808082b,
-+0x2b082b1908081908,0x2b082b2b08190819,0x2b19080808081908,0x2b19080808190808,
-+0x2b190808082b1908,0x2b19080819080808,0x2b1908082b2b0819,0x2b1908190819192b,
-+0x2b1908192b080808,0x2b19082b19081919,0x2b19190808080808,0x2b191908082b082b,
-+0x2b19190819081908,0x2b19191919190819,0x2b192b082b080819,0x2b192b19082b0808,
-+0x2b2b08080808082b,0x2b2b080819190808,0x2b2b08082b081919,0x2b2b081908082b19,
-+0x2b2b082b08080808,0x2b2b190808192b08,0x2b2b2b0819190808,0x2b2b2b1908081908
-+};
-+static const uint8_t KSIGNS[128] = {
-+0,129,130,3,132,5,6,135,136,9,10,139,12,141,142,15,
-+144,17,18,147,20,149,150,23,24,153,154,27,156,29,30,159,
-+160,33,34,163,36,165,166,39,40,169,170,43,172,45,46,175,
-+48,177,178,51,180,53,54,183,184,57,58,187,60,189,190,63,
-+192,65,66,195,68,197,198,71,72,201,202,75,204,77,78,207,
-+80,209,210,83,212,85,86,215,216,89,90,219,92,221,222,95,
-+96,225,226,99,228,101,102,231,232,105,106,235,108,237,238,111,
-+240,113,114,243,116,245,246,119,120,249,250,123,252,125,126,255
-+};
-+static float cpu_block_dot(const uint8_t* block, const float* x) {
-+    uint16_t db; std::memcpy(&db, block, 2);
-+    const float d = f16_to_f32(db);
-+    const uint16_t* qs16 = (const uint16_t*)(block + 2);
-+    double total = 0.0;
-+    for (int ib = 0; ib < 8; ++ib) {
-+        uint32_t aux[2]; std::memcpy(aux, qs16 + 4*ib, 8);
-+        const uint8_t* aux8 = (const uint8_t*)aux;
-+        const float dbv = d * (0.5f + (float)(aux[1] >> 28)) * 0.25f;
-+        for (int l = 0; l < 4; ++l) {
-+            uint8_t signs = KSIGNS[(aux[1] >> (7*l)) & 127];
-+            const uint8_t* grid = (const uint8_t*)&IQ2XXS_GRID[aux8[l]];
-+            for (int j = 0; j < 8; ++j) {
-+                float v = dbv * (float)grid[j];
-+                if (signs & (1u << j)) v = -v;
-+                total += (double)v * x[ib*32 + l*8 + j];
-+            }
-+        }
-+    }
-+    return (float)total;
-+}
-+
-+
-+static uint32_t rng_state = 0x9e3779b9u;
-+static uint8_t rng_byte() {
-+    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
-+    return (uint8_t)(rng_state >> 24);
-+}
-+
-+int main() {
-+    vk::Context ctx;
-+    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
-+    ctx.kernel_dir = "shaders/q4";
-+    int lib = ctx.compile({"iq2xxs_mv.comp"});
-+    vk::Pipeline p = ctx.pipeline(lib, "iq2xxs_mv");
-+
-+    const uint32_t n_in = 2048;
-+    const uint32_t rows = 37;  // odd: grid tail
-+    const uint32_t nb = n_in / 256;
-+    std::vector<uint8_t> W((size_t)rows * nb * 66);
-+    for (auto& b : W) b = rng_byte();
-+    for (size_t blk2 = 0; blk2 < (size_t)rows * nb; ++blk2) {
-+        uint8_t* b = &W[blk2 * 66];
-+        uint16_t dv = (uint16_t)(0x3800u + (rng_byte() & 0x3F) * 16u);
-+        std::memcpy(b, &dv, 2);
-+    }
-+    std::vector<float> x(n_in);
-+    for (uint32_t i = 0; i < n_in; ++i) x[i] = std::sin((float)i * 0.013f) * 0.7f + (float)(i % 7) * 0.01f;
-+
-+    vk::Buffer bw = ctx.alloc(W.size());
-+    vk::Buffer bx = ctx.alloc(x.size() * 4);
-+    vk::Buffer by = ctx.alloc(rows * 4);
-+    std::memcpy(bw.ptr, W.data(), W.size());
-+    std::memcpy(bx.ptr, x.data(), x.size() * 4);
-+
-+    auto run = [&](uint32_t r) {
-+        vk::Dispatch d;
-+        d.p = &p;
-+        d.args.push_back(vk::Arg::B(bw));
-+        d.args.push_back(vk::Arg::B(bx));
-+        d.args.push_back(vk::Arg::B(by));
-+        d.args.push_back(vk::Arg::V(n_in));
-+        d.args.push_back(vk::Arg::V(r));
-+        d.args.push_back(vk::Arg::V(r * nb * 66));
-+        d.args.push_back(vk::Arg::V(0u));
-+        d.args.push_back(vk::Arg::V(r));
-+        d.grid[0] = (r + 15) / 16;
-+        d.tg[0] = 256;
-+        return ctx.run({d});
-+    };
-+    double ms = run(rows);
-+
-+    const float* y = by.as<float>();
-+    int bad = 0;
-+    double max_rel = 0.0;
-+    for (uint32_t r = 0; r < rows; ++r) {
-+        double want = 0.0;
-+        for (uint32_t b = 0; b < nb; ++b)
-+            want += cpu_block_dot(&W[((size_t)r * nb + b) * 66], &x[b * 256]);
-+        double got = y[r];
-+        if (!std::isfinite(got) || !std::isfinite(want)) { std::fprintf(stderr, "nonfinite row %u\n", r); ++bad; }
-+        double rel = std::fabs(got - want) / (std::fabs(want) + 1e-3);
-+        if (rel > max_rel) max_rel = rel;
-+        if (rel > 1e-3 && ++bad < 5)
-+            std::fprintf(stderr, "row %u: got %g want %g rel %g\n", r, got, want, rel);
-+    }
-+    std::fprintf(stderr, "parity: rows=%u n_in=%u max_rel=%.3g gpu=%.3fms bad=%d\n",
-+                 rows, n_in, max_rel, ms * 1e3, bad);
-+    if (bad) return 1;
-+
-+    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
-+    const uint32_t trows = 8192;
-+    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 66);
-+    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 66);
-+    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
-+    vk::Buffer ty = ctx.alloc(trows * 4);
-+    vk::Dispatch d;
-+    d.p = &p;
-+    d.args.push_back(vk::Arg::B(tw));
-+    d.args.push_back(vk::Arg::B(bx));
-+    d.args.push_back(vk::Arg::B(ty));
-+    d.args.push_back(vk::Arg::V(n_in));
-+    d.args.push_back(vk::Arg::V(trows));
-+    d.args.push_back(vk::Arg::V(trows * nb * 66));
-+    d.args.push_back(vk::Arg::V(0u));
-+    d.args.push_back(vk::Arg::V(trows));
-+    d.grid[0] = (trows + 7) / 8;
-+    d.tg[0] = 256;
-+    double tms = 0.0;
-+    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
-+    double gib = (double)trows * nb * 66 / (1024.0 * 1024 * 1024);
-+    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
-+                 trows, n_in, tms * 1e3, gib / tms);
++    std::fprintf(stderr, "timing: %ux%u batched %.3fms  %.1f GB/s effective (report-only)\n",
++                 ttrows, n_in, tms * 1e3, gib / tms);
 +    std::fprintf(stderr, "PASS iq2xxs_mv\n");
 +    return 0;
 +}
