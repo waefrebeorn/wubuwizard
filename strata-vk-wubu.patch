@@ -2523,7 +2523,7 @@ index 0fadd77..c706251 100644
              st.compute_logits = true;
              int32_t tok = 0;
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
-index 994045e..af51601 100644
+index 994045e..9a92fa7 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_common.h
 @@ -60,7 +60,7 @@ inline bool gguf_type_has_vulkan_kernel(uint32_t t) noexcept {
@@ -3204,7 +3204,7 @@ index 994045e..af51601 100644
          sec4_off = ((sec1_bytes + pg - 1) / pg) * pg;
          sec4_bytes = cur_exp_off;
          fsize = sec4_off + sec4_bytes;
-@@ -761,21 +1209,48 @@ struct InkVulkanModel {
+@@ -761,21 +1209,64 @@ struct InkVulkanModel {
              return false;
          }
          base = static_cast<uint8_t*>(m);
@@ -3232,9 +3232,26 @@ index 994045e..af51601 100644
  
          // 4. Stream native lossless GGUF_RAW (or transcode exotic quants) in parallel directly into base + sec4_off
          const int n_threads = ink2::transcode::default_transcode_threads();
+-        bool ok = ink2::transcode::parallel_run(n_total, n_threads, [&](size_t gid, std::string& lerr) -> bool {
 +        std::atomic<long long> dbg_read_ns{0}, dbg_memcpy_ns{0};
 +        const double _loop_t0 = vk::now_s();
-         bool ok = ink2::transcode::parallel_run(n_total, n_threads, [&](size_t gid, std::string& lerr) -> bool {
++        // File-order work queue (wakeup #75): gid is popularity order, which
++        // reads the GGUF expert tensors randomly (cold SSD: 0.64 GB/s). di
++        // enumerates (layer, expert) = file stacking order, so dispatching
++        // in di order makes all three tensor streams sequential + arena
++        // writes monotonic. Escape: STRATA_VK_EXPERT_GID_ORDER=1.
++        std::vector<size_t> exp_order(n_total);
++        for (size_t i = 0; i < n_total; ++i) exp_order[i] = i;
++        if (!std::getenv("STRATA_VK_EXPERT_GID_ORDER")) {
++            std::sort(exp_order.begin(), exp_order.end(), [&](size_t a, size_t b) {
++                size_t da = dir_idx_by_gid[a], db = dir_idx_by_gid[b];
++                if (da == (size_t)-1) da = (size_t)-2;
++                if (db == (size_t)-1) db = (size_t)-2;
++                return da < db;
++            });
++        }
++        bool ok = ink2::transcode::parallel_run(n_total, n_threads, [&](size_t work_idx, std::string& lerr) -> bool {
++            const size_t gid = exp_order[work_idx];
              const size_t di = dir_idx_by_gid[gid];
              if (di == (size_t)-1) return true;
              std::vector<uint8_t> body;
@@ -3255,7 +3272,7 @@ index 994045e..af51601 100644
                  if (!mf.read_expert_body(di, body, lerr)) return false;
              } else {
                  if (!ink2::transcode::read_or_transcode_expert(mf, di, body, dn_off, gu_code, dn_code, lerr)) {
-@@ -786,17 +1261,43 @@ struct InkVulkanModel {
+@@ -786,17 +1277,43 @@ struct InkVulkanModel {
                  lerr = "expert body exceeded planned arena slot";
                  return false;
              }

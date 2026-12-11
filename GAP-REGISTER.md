@@ -4096,3 +4096,10 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 ## 2026-12-10 WAKEUP #74: multi-slot correctness verified post-#73 (no code change)
 - Bench parallel slots use offset synthetic prompts by design (tid = 100 + ((s*31+pos) % 1000)), so cross-slot divergence is expected semantics, not corruption.
 - Oracle: per-slot sequences invariant across --parallel 2/3/4 (gen16/32, prompt512), and slot0 == single-slot sequence exactly. All True. No stale-slot-id corruption after the aperture-arena fix; #73 retroactive warning discharged for the tested paths (b_slot_ids etc. GPU-read host buffers now aperture-backed or per-take alloc).
+
+## 2026-12-10 WAKEUP #75: cold-start attribution complete; expert read is hardware-bound
+- Measured cold (drop_caches, gen1): default wall 8.58s, ICD-pinned 7.96s, pinned+async-open-off 8.25s. Async open saves ~0.3s cold (verifies #62 hypothesis); ICD pin saves ~0.6s cold.
+- Cold waterfall (pinned): manifest/sec1 assemble overlapped 1.35s, expert read wall 4.65-4.72s (~3.3GB), wraps 0.74s, runner init 0.21s, teardown 0.27s.
+- Expert cold read invariant to thread count (1/4/16 all ~4.65s) and to dispatch order (gid popularity vs di file order). dd probe after drop_caches: buffered sequential 3000MB = 5.38s, direct = 5.96s -> cold NVMe ramp ceiling ~0.5GB/s; mmap-fault expert reads at ~0.7GB/s already beat it. No software headroom via pread/io_uring expected.
+- Kept di-order dispatch (neutral warm, fp exact; sequential streams principled for other media). Escape STRATA_VK_EXPERT_GID_ORDER=1.
+- Cold-start verdict: 8.58s default cold / 7.96s pinned, warm 2.54s wall (gen1 incl. teardown). Remaining cold mass = SSD ramp on ~6.3GB of reads (sec1+experts), not software.
