@@ -4001,3 +4001,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - #52's "instance 0.05s" was WRONG: those stamps' _ct0 was anchored after vkCreateInstance. Properly stamped from ctor entry: vkCreateInstance 1.33s, ctor total 1.43s. This explains the persistent 1.44s manifest->context gap since #49.
 - Root cause: 9 ICDs installed (asahi/gfxstream/intel x2/lvp/nouveau/nvidia/radeon/virtio); the Vulkan loader probes every ICD on instance creation. Measured: VK_ICD_FILENAMES=nvidia_icd.json -> 0.03s; VK_LOADER_DRIVERS_SELECT=*nvidia* -> 0.02s.
 - Code: STRATA_VK_ICD=<icd.json> opt-in in Context ctor (setenv VK_ICD_FILENAMES if unset, before first Vulkan call). Default unchanged (multi-GPU/other-driver boxes unaffected). Serve mode amortizes instance creation anyway; bench/CLI users gain 1.3s with the env.
+
+## 2026-12-10 WAKEUP #57: pool fill via D2D from sec4 wraps (traffic win, wall wash)
+- Pool bytes previously crossed PCIe twice: once in sec4 wraps, again H2D from host arena (overlapped with wraps on a thread). Now: wraps -> flatten/remap (orig_chunk_/orig_off_ already saved) -> single-batch vkCmdCopyBuffer D2D sec4 pieces -> pool_buf_. Escape INK_VK_POOL_H2D=1 (old overlapped H2D).
+- Hole-skipping wraps REJECTED first: pool order is round-robin by expert id (scattered ranges, hundreds of holes).
+- Measured: wraps stamp 1.97->1.76s (no PCIe contention), D2D+remap tail ~0.19s, wrap-buffers total 3.19->3.17s = WASH on wall (H2D overlapped perfectly; D2D tail is remap-loop-bound, single-batch submit changed nothing). Kept for traffic: -4 GiB PCIe + -4 GiB host reads per load; fp dcdceeec... exact, suffix battery identical. Reopen overlap (D2D per-chunk as wraps land) only if load wall matters more.
