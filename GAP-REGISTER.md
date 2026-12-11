@@ -4026,3 +4026,9 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 ## 2026-12-10 WAKEUP #61: serve mode smoke-verified post arena/D2D changes
 - --serve --native /tmp/M (stdin line protocol): INFO/READY handshake, `GEN 8 <comma-ids>` -> PP + 8 T lines + DONE; tokens 745 68014 33 13 220 44781 68014 34 == canonical bench continuation (cross-mode consistency). QUIT exits 0. Warm serve: PP 270ms, 8 tok done 337ms cumulative.
 - Protocol note: ids are ONE comma-joined last token; all preceding tokens must be k=v (parser loops k+1<size as keys).
+
+## 2026-12-10 WAKEUP #62: async manifest open (bench + serve paths)
+- AsyncOpen helper: mf.open() on a thread while make_default_backend constructs the Vulkan Context; join before init(mf). Escape STRATA_VK_NO_OPEN_ASYNC=1; force_cpu stays serial.
+- Measured main->context-ready: async 0.17s vs serial 0.71s (warm caches; instance scan itself now ~0.15s after cache warm -- the 1.33s at #56 was cold-cache). True total saving = min(instance, open) ~0.15s warm, up to ~0.5s cold. Never worse than serial + thread spawn.
+- Also measured: serve tiny-prompt PP ~267ms steady = inherent weight-streaming per forward (bench prompt12 prefill 240ms confirms), not tape/record overhead.
+- fp dcdceeec... exact; serve GEN smoke green post-change.
