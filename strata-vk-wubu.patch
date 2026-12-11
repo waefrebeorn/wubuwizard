@@ -14541,10 +14541,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..0b38008
+index 0000000..41ec2dc
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,1101 @@
+@@ -0,0 +1,1111 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -14763,6 +14763,7 @@ index 0000000..0b38008
 +            pool_g = ctx.alloc(pool_cap * mg);
 +            pool_u = ctx.alloc(pool_cap * mu);
 +            pool_dn = ctx.alloc(pool_cap * md);
++            slotidx = ctx.alloc(64);
 +            std::fprintf(stderr, "runner: expert pool cap=%zu slots (%.2f GiB budget)\n",
 +                         pool_cap, budget / 1073741824.0);
 +        }
@@ -15069,8 +15070,12 @@ index 0000000..0b38008
 +            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
 +                d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
 +                d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
-+            for (uint32_t s = 0; s < KUSE; ++s)
-+                gemv(pool_dn, eg, edn, td_all->type, FF, NE, 1.0f, (size_t)slots[s] * pool_ebd, (size_t)s * FF * 4, (size_t)s * NE * 4);
++            {   // batched down-experts (leg76): one gemv_x dispatch for all
++                // KUSE slots via GPU slot table (was 8 single gemv dispatches).
++                uint32_t* sp = slotidx.as<uint32_t>();
++                for (uint32_t s = 0; s < KUSE; ++s) sp[s] = slots[s];
++                gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, &slotidx);
++            }
 +            {   vk::Dispatch d; d.p = &pipe["wacc"];
 +                d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
 +                d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
@@ -15472,7 +15477,7 @@ index 0000000..0b38008
 +                      vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
 +            d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
 +        flush();
-+        if (il + 1 < nlay) { drain_except_last(); stage_layer(il + 1, (il + 1) % 2); }  // overlap staging w/ GPU (leg51)
++        if (il + 1 < nlay) { drain_except_last(); }  // staging moved to layer start (leg77)
 +
 +        if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_attn_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
 +        // ---- ffn half ----
@@ -15593,6 +15598,11 @@ index 0000000..0b38008
 +            d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
 +        if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_exp_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
 +        flush();
++        // Leg77c: stage next layer NOW. ffn(il) tape is newest pending and
++        // keeps running (~19ms) during the 21ms memcpy; drain_except_last
++        // waits attn(il) (set[(il+1)%2] last read by ffn(il-1), drained at
++        // the mid-layer drain). Safe: ffn(il) reads set[il%2], not the target.
++        if (il + 1 < nlay) { drain_except_last(); stage_layer(il + 1, (il + 1) % 2); }
 +    }
 +
 +    pos += M;
@@ -15648,7 +15658,7 @@ index 0000000..0b38008
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..732be46
+index 0000000..c4c78d8
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
 @@ -0,0 +1,145 @@
@@ -15693,7 +15703,7 @@ index 0000000..732be46
 +    vk::Buffer ple_emb, ple_key, ple_val, ple_kn, ple_qn, ple_gated, ple_nrm, ple_gate4, ple_hist;
 +    // Resident expert pool (only expert path; Q4RUN_POOL_MIB sizes it): LRU slots across all layers,
 +    // per-kind arrays [cap][kind expert bytes]. Key = layer*256+expert.
-+    vk::Buffer pool_g, pool_u, pool_dn;
++    vk::Buffer pool_g, pool_u, pool_dn, slotidx;  // slotidx: decode batched-down slot table (leg76)
 +    size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
 +    std::list<uint32_t> pool_lru;  // front = MRU
 +    std::unordered_map<uint32_t, std::pair<uint32_t, std::list<uint32_t>::iterator>> pool_map;
