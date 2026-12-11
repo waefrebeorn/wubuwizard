@@ -4092,3 +4092,7 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Fix: Context::alloc_dl_hv() - DEVICE_LOCAL|HOST_VISIBLE|COHERENT types only, empty Buffer if none fits. host_take uses it (initial arena 4MB; growth 2x); on empty, host_arena_failed -> permanent per-take cx->alloc fallback (tiny takes still land aperture). Doorbell suppression REMOVED - doorbell buffers back in arena, serve completes.
 - RETROACTIVE WARNING on #72: any host buffer read by GPU from the sysmem arena was silently stale (multi-slot b_slot_ids would corrupt). Bench/suffix passed because content was zero/unchanged. Fixed by aperture-only arena.
 - Verified: serve tokens arena-on == arena-off (171411 68014 35 13), bench512 fp golden, suffix_edit+code IDENTICAL, zombies 0.
+
+## 2026-12-10 WAKEUP #74: multi-slot correctness verified post-#73 (no code change)
+- Bench parallel slots use offset synthetic prompts by design (tid = 100 + ((s*31+pos) % 1000)), so cross-slot divergence is expected semantics, not corruption.
+- Oracle: per-slot sequences invariant across --parallel 2/3/4 (gen16/32, prompt512), and slot0 == single-slot sequence exactly. All True. No stale-slot-id corruption after the aperture-arena fix; #73 retroactive warning discharged for the tested paths (b_slot_ids etc. GPU-read host buffers now aperture-backed or per-take alloc).
