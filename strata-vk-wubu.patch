@@ -11562,10 +11562,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..db05ef1
+index 0000000..79ae922
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,561 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -11998,39 +11998,70 @@ index 0000000..db05ef1
 +                         ebd = (size_t)td_all->nbytes / NEXP;
 +            auto t0 = std::chrono::steady_clock::now();
 +            uint32_t slots[KUSE];
-+            {   // Resident pool: per-expert GEMV with slot offset binds.
-+                // Route sync above drained the GPU, so slot reuse is safe.
-+                // Two passes: gu/up first (dn must wait for batched silu_mul).
++            {   // Resident pool (only expert path). Hit GEMVs are recorded and
++                // submitted FIRST (leg33) so the GPU runs them while miss slots
++                // are memcpy-staged; miss GEMVs follow in the same tape order
++                // before silu_mul. Eviction skips this layer's picks (a hit
++                // slot may have a recorded-but-not-run GEMV in the tape).
++                uint32_t keys[KUSE];
++                for (uint32_t s = 0; s < KUSE; ++s) keys[s] = (uint32_t)il * NEXP + eidx[s] % NEXP;
++                const bool deferred = pool_cap >= 2 * KUSE;
++                uint32_t miss_s[KUSE], miss_e[KUSE]; uint32_t nmiss = 0;
++                auto record_gu = [&](uint32_t s, uint32_t slot) {
++                    gemv(pool_g, mixed, eg, tg_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebg, 0, (size_t)s * FF * 4);
++                    gemv(pool_u, mixed, eu, tu_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebu, 0, (size_t)s * FF * 4);
++                };
 +                for (uint32_t s = 0; s < KUSE; ++s) {
 +                    const uint32_t e = eidx[s] % NEXP;
-+                    const uint32_t key = (uint32_t)il * NEXP + e;
++                    const uint32_t key = keys[s];
 +                    auto it = pool_map.find(key);
-+                    uint32_t slot;
 +                    if (it != pool_map.end()) {
 +                        ++pool_hits;
-+                        slot = it->second.first;
++                        slots[s] = it->second.first;
 +                        pool_lru.erase(it->second.second);
 +                        it->second.second = pool_lru.insert(pool_lru.begin(), key);
++                        record_gu(s, slots[s]);
 +                    } else {
 +                        ++pool_miss;
++                        uint32_t slot;
 +                        if (pool_map.size() >= pool_cap) {
-+                            uint32_t victim = pool_lru.back(); pool_lru.pop_back();
++                            auto itr = pool_lru.end();
++                            uint32_t victim;
++                            do { --itr; victim = *itr; } while (itr != pool_lru.begin() &&
++                                std::find(keys, keys + KUSE, victim) != keys + KUSE);
 +                            slot = pool_map[victim].first;
++                            pool_lru.erase(itr);
 +                            pool_map.erase(victim);
 +                        } else {
 +                            slot = (uint32_t)pool_map.size();
 +                        }
++                        slots[s] = slot;
++                        pool_map[key] = {slot, pool_lru.insert(pool_lru.begin(), key)};
++                        if (deferred) {
++                            miss_s[nmiss] = s; miss_e[nmiss] = e; ++nmiss;
++                        } else {  // tiny pool: stage now, in-order (old behavior)
++                            std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
++                                        (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
++                            std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
++                                        (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
++                            std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
++                                        (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
++                            record_gu(s, slot);
++                        }
++                    }
++                }
++                if (nmiss) {
++                    flush();  // hit GEMVs executing on GPU during miss staging below
++                    for (uint32_t m = 0; m < nmiss; ++m) {
++                        const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
 +                        std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
 +                                    (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
 +                        std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
 +                                    (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
 +                        std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
 +                                    (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
-+                        pool_map[key] = {slot, pool_lru.insert(pool_lru.begin(), key)};
 +                    }
-+                    slots[s] = slot;
-+                    gemv(pool_g, mixed, eg, tg_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebg, 0, (size_t)s * FF * 4);
-+                    gemv(pool_u, mixed, eu, tu_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebu, 0, (size_t)s * FF * 4);
++                    for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
 +                }
 +            }
 +            if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
