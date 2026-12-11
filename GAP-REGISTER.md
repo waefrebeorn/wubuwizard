@@ -3896,3 +3896,28 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Battery post all flips: suffix-edit identical 15/31,
   dspark identical (ON dec 1197 vs OFF 2317), suffix-code
   identical 41/41 (ON dec 1044 vs OFF 2498). All rc0.
+
+## 2026-12-10 WAKEUP #46: relpos S sweep wash; bf16_mm exhausted; kernel space closed on this driver
+- relpos decode: splitk kernel exists (grid M,8,8; taken when
+  M<=32 && pos>=256). p512/gen128: splitk 431.8ms n=6144 (70us/
+  dispatch at seq~576) vs p32 sink path 54.7us at seq~96 --
+  seq x6 -> time x1.28 (NOT latency-chain bound). S_PARTS 8->16
+  (both kernels + host grid.z + allocs): splitk 409.1, reduce
+  49.1->61.4, total -2%, fp identical at p512/gen128. WASH,
+  reverted (grouping change not worth class risk for 0.2%).
+- bf16_mm: already BK64; inner loop converts each ws element
+  32x (once per token-lane) but f32-staging variant already
+  probed #24 (1147ms wash). Pad variant washed too. FMA-bound;
+  CLOSED.
+- Decode wall audit (gen128): pools sum ~5.4s vs wall 5.96s
+  (~9% graph gaps/timestamp slop) -- no actionable gap found.
+- KERNEL SPACE VERDICT (all measured, this driver): exact-class
+  prefill 84.0 ppts default (REG+DNSH, chunk4, M>=32 gates);
+  decode 21.5 tps situ-exact. Every further avenue measured
+  slower/wash/blocked: int8 CM/CM2 (hangs + rate parity),
+  fp16-CM-exact (slower than DP4A), Ozaki (wash by bound),
+  tile/BK/local/chunk variants (optima found), relpos S-sweep,
+  trunk vec4/pad (wash), decode REG (2x rejected).
+  REOPEN ONLY ON: driver/glslang update (retest /tmp/cm2pe_wg
+  per-element + /tmp/icmtoy2 classic int8 first), or user tier
+  decision (CM-on 235-255 ppts opt-in exists today).
