@@ -4274,3 +4274,4 @@ LEG96 REJECTED (reverted): q4k_gemm BN128 register-blocked tile (accr[4][8], 4 f
 LEG98 (strata): word-load step2 in dense GEMMs: pfbench2 412.1->430.0@512 (bar 775), decode 25.8 (bar 104.7). K16 int8 coopmat re-confirmed dead (silent zeros) - iq2xs/iq2s/q6 half-tile zero waste structural, ceiling ~half of single-step kernels.
 LEG99 (strata): gdn_step reciprocal-decay replacing per-pair exp() (~256/thread/chunk): gate PASS, TIME_GRAPH 126.6 vs 127.7ms. pfbench2 ~430@512 (bar 775), decode 25.8 (bar 104.7).
 LEG100 REJECTED (reverted): qsa_attn FMA-poly exp: qsa 149.3 vs 127.3ms (+17%) - SFU exp not the bound. Prefill ~430@512 (bar 775), decode 25.8 (bar 104.7).
+LEG101 (strata): iq4nl_embed vec4 restructure: 30.2->19.6ms. pfbench2 ~428-430@512 (bar 775), decode 25.8 (bar 104.7).
