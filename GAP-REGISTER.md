@@ -3954,3 +3954,11 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (#46/#47 verdicts stand, now incl. compiler + kv-fp8 +
   turbo). Reopen triggers unchanged: driver update (int8
   toy retest), user tier decision (CM-on / DNREG opt-ins).
+
+## 2026-12-10 WAKEUP #49: cold-start 11.1s -> 7.4s (pipeline cache + ingest parallel/prefault)
+- Online research (user order): docs.vulkan.org pipeline-cache sample (standard persisted VkPipelineCache practice; VK_KHR_pipeline_binary crashes on NVIDIA proprietary -- NOT used); llama.cpp load postmortem #25951 (CPU repacking dominates slow GGUF loads -- our sec1 assembly exactly); GLSL_KHR_cooperative_matrix manual (coopMatLoad alignment = min(16B, row size); int8 loads need StorageBuffer8BitAccess with matching element type); ggml-vulkan reads `coopmat_int_support` NOWHERE (upstream TODO; measured int8 coopmat ~24 TOPS vs dotPacked4x8 ~23 TOPS -- no edge, int8-coopmat direction stays CLOSED on evidence, not just driver hangs).
+- Persistent VkPipelineCache in vk_rt: validated header (driverVersion+deviceName), ~/.cache/strata-vk/pipeline.cache (2MB), save on Context dtor, escape STRATA_VK_PIPE_CACHE=0 / _PATH. Saves ~1.3s.
+- STRATA_VK_TIMING=1 phase stamps everywhere (main/manifest/context/load sub-phases/runner/xfer phases). Full startup budget measured: spawn->main 0, manifest 2.81s->0.6s, context 1.45s, init 5.5s, teardown 0.73s.
+- transfer(): host-RAM staging (alloc_staging picks non-device-local HV+coherent) + persistent grow-once big stage (xfer_big_) -- pool copy 1.42s->0.73s (per-call 280MB alloc churn was ~24ms x 15).
+- sec1 ingest: parallel row conversion (copy_mat_bf16/q8row/dense + ink_q8f_pack_par over tiles) + manual arena (realloc, mutex) with background prefault thread touching pages ahead of frontier + MADV_WILLNEED thread over file tensors. sec1 assembly 2.88s->0.59s. Zero-semantics: fresh anon pages zero; q8row pad rows explicit memset; gaps unread.
+- Verified: bench512 fp dcdceeec... prefill 84.0 (unchanged); wall gen1 11.09->7.38s warm; suffix-edit identical 11/28, suffix-code identical 41/41, DSpark identical 40/42. Remaining startup: wraps (host-import page tables) 1.75s, context creation 1.45s, ANON-arena memcpy phase ~2.2s, teardown 0.73s.
