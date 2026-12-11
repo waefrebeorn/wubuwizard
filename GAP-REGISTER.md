@@ -4121,3 +4121,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Segments (warm): pipelines 0.014, arenas 0.039, visits 0.039, doorbell done 0.079 (host-misc+aperture allocs 0.041), gridtab 0.082, scratch2 0.127 (scratch arena allocs 0.045), misc done 0.137, init-total 0.14.
 - Tried 256MB first scratch arena + 16MB first host arena: scratch segment vanished but init regressed 0.14->0.21s -- 512MB total pending zero-fills hit the flush threshold mid-init (submit+wait ~0.1s). Reverted; 64MB/4MB starts keep pending <512MB so the flush defers past init.
 - Verdict: init floor ~0.14s is driver alloc latency (3 scratch + ~4 aperture allocs); further cuts need fewer/bigger driver allocs without flushing -- not justified at 0.04s scale.
+
+## 2026-12-10 WAKEUP #79: threading-change stress pass (verification only)
+- Post #76 RowPool + #77 wrap thread + #78 stamps: bench512 x3 fp golden dcdceeecad81cc8c, serve x2 canonical tokens, no hangs/races observed. Static RowPool lifetime + early wrap thread clean across runs.
+- Warm accounting (clean run): exec ~0.1 + manifest 0.34 (build overlapped w/ ctx) + load 0.85 + runner init 0.14 + teardown 0.28 (vcache+pool+device 0.25 floor). External wall variance is system-load noise, not internal segments.
+- Thread-cap experiment (STRATA_INGEST_THREADS) does not reach the expert loop (default_transcode_threads) -- noted, no change (stamps identical).
