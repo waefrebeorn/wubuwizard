@@ -4890,10 +4890,10 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..9770cfe 100644
+index 6707c27..dfcb717 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,36 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,38 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
@@ -4927,6 +4927,8 @@ index 6707c27..9770cfe 100644
 +target_link_libraries(gdn_norm_gate_test PRIVATE vk_rt)
 +add_executable(q8_0_mv_test tests/q8_0_mv_test.cpp)
 +target_link_libraries(q8_0_mv_test PRIVATE vk_rt)
++add_executable(hc_glue_test tests/hc_glue_test.cpp)
++target_link_libraries(hc_glue_test PRIVATE vk_rt)
  
  # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
@@ -8700,6 +8702,150 @@ diff --git a/engine/vulkan/shaders/q4/gdn_step.spv b/engine/vulkan/shaders/q4/gd
 new file mode 100644
 index 0000000..d4a99f6
 Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_step.spv differ
+diff --git a/engine/vulkan/shaders/q4/hc_combine.comp b/engine/vulkan/shaders/q4/hc_combine.comp
+new file mode 100644
+index 0000000..5328b04
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/hc_combine.comp
+@@ -0,0 +1,21 @@
++// hc_combine.comp - HC combine: streams[s] += block * 2*sigmoid(inject[s]).
++// Thread per (s,i) element over [hc][D]. Buffers: STREAMS f32 in/out,
++// BLOCK f32 [D], INJECT f32 [hc]. Push {D, hc}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) buffer STREAMS { float st[]; };
++layout(set = 0, binding = 1) readonly buffer BLOCK { float blk[]; };
++layout(set = 0, binding = 2) readonly buffer INJECT { float inj[]; };
++
++layout(push_constant) uniform PC { uint D; uint hc; } pc;
++
++void main() {
++    const uint idx = gl_GlobalInvocationID.x;
++    if (idx >= pc.D * pc.hc) return;
++    const uint s = idx / pc.D;
++    const uint i = idx - s * pc.D;
++    float w = 2.0 / (1.0 + exp(-inj[s]));
++    st[idx] += blk[i] * w;
++}
+diff --git a/engine/vulkan/shaders/q4/hc_combine.spv b/engine/vulkan/shaders/q4/hc_combine.spv
+new file mode 100644
+index 0000000..955e9a5
+Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_combine.spv differ
+diff --git a/engine/vulkan/shaders/q4/hc_mix_collapse.comp b/engine/vulkan/shaders/q4/hc_mix_collapse.comp
+new file mode 100644
+index 0000000..cd1516e
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/hc_mix_collapse.comp
+@@ -0,0 +1,23 @@
++// hc_mix_collapse.comp - HC pre-mix step 4: mixed = mean_s xn[s]*sigmoid(gate[s]).
++// Thread per element i in [0,D). Buffers: XN f32 [hc][D], GATE f32 [hc][D],
++// MIXED f32 [D]. Push {D, hc}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer XN { float xn[]; };
++layout(set = 0, binding = 1) readonly buffer GATE { float gate[]; };
++layout(set = 0, binding = 2) writeonly buffer MIXED { float mixed[]; };
++
++layout(push_constant) uniform PC { uint D; uint hc; } pc;
++
++void main() {
++    const uint i = gl_GlobalInvocationID.x;
++    if (i >= pc.D) return;
++    float acc = 0.0;
++    for (uint s = 0u; s < pc.hc; ++s) {
++        float g = 1.0 / (1.0 + exp(-gate[s * pc.D + i]));
++        acc += xn[s * pc.D + i] * g;
++    }
++    mixed[i] = acc / float(pc.hc);
++}
+diff --git a/engine/vulkan/shaders/q4/hc_mix_collapse.spv b/engine/vulkan/shaders/q4/hc_mix_collapse.spv
+new file mode 100644
+index 0000000..0d6ffbe
+Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_mix_collapse.spv differ
+diff --git a/engine/vulkan/shaders/q4/hc_norm_gamma.comp b/engine/vulkan/shaders/q4/hc_norm_gamma.comp
+new file mode 100644
+index 0000000..abc3fe0
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/hc_norm_gamma.comp
+@@ -0,0 +1,37 @@
++// hc_norm_gamma.comp - HC pre-mix step 1: per-stream RMSNorm x gamma.
++// One workgroup (256 threads) per stream; stride-256 reduction over D.
++// gamma layout is [s][i] contiguous per stream (GGUF ne0=n_embd), unlike
++// q4_rms_norm's shared w[d]. Buffers: X f32 [hc][D], GAMMA f32 [hc][D],
++// OUT f32 [hc][D]. Push {D, eps}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer X { float x[]; };
++layout(set = 0, binding = 1) readonly buffer GAMMA { float g[]; };
++layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
++
++layout(push_constant) uniform PC { uint D; float eps; } pc;
++
++shared float red[256];
++
++void main() {
++    const uint s = gl_WorkGroupID.x;
++    const uint tid = gl_LocalInvocationIndex;
++    const uint off = s * pc.D;
++    float ss = 0.0;
++    for (uint d = tid; d < pc.D; d += 256u) {
++        float v = x[off + d];
++        ss += v * v;
++    }
++    red[tid] = ss;
++    barrier();
++    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
++        if (tid < stride) red[tid] += red[tid + stride];
++        barrier();
++    }
++    const float inv = inversesqrt(red[0] / float(pc.D) + pc.eps);
++    for (uint d = tid; d < pc.D; d += 256u) {
++        o[off + d] = x[off + d] * inv * g[off + d];
++    }
++}
+diff --git a/engine/vulkan/shaders/q4/hc_norm_gamma.spv b/engine/vulkan/shaders/q4/hc_norm_gamma.spv
+new file mode 100644
+index 0000000..275a1c1
+Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_norm_gamma.spv differ
+diff --git a/engine/vulkan/shaders/q4/hc_silu_split.comp b/engine/vulkan/shaders/q4/hc_silu_split.comp
+new file mode 100644
+index 0000000..6feb4f1
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/hc_silu_split.comp
+@@ -0,0 +1,23 @@
++// hc_silu_split.comp - HC step 3+5: lo = silu(lo_inj[0..hc_lr]) in place;
++// inject_out = lo_inj[hc_lr..hc_lr+hc] copied out (unscaled, pre-silu tail).
++// Thread per element of LO_INJ (hc_lr+hc). Buffers: LO_INJ f32 in/out
++// (first hc_lr entries become silu'd lo), INJECT f32 [hc] out.
++// Push {hc_lr, hc}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) buffer LO { float lo[]; };
++layout(set = 0, binding = 1) writeonly buffer INJECT { float inj[]; };
++
++layout(push_constant) uniform PC { uint hc_lr; uint hc; } pc;
++
++void main() {
++    const uint i = gl_GlobalInvocationID.x;
++    if (i < pc.hc_lr) {
++        float v = lo[i];
++        lo[i] = v / (1.0 + exp(-v));
++    } else if (i < pc.hc_lr + pc.hc) {
++        inj[i - pc.hc_lr] = lo[i];
++    }
++}
+diff --git a/engine/vulkan/shaders/q4/hc_silu_split.spv b/engine/vulkan/shaders/q4/hc_silu_split.spv
+new file mode 100644
+index 0000000..ff1c0a8
+Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
 index 0000000..fe6779e
@@ -12567,6 +12713,144 @@ index 0000000..d87b5f7
 +    // pure-rel meaningless there - same convention as tools/gdn_test.c).
 +    if (bad || worst_yo > 2e-3 || worst_abs_state > 1e-5) return 1;
 +    std::fprintf(stderr, "PASS gdn_step (vk)\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/hc_glue_test.cpp b/engine/vulkan/tests/hc_glue_test.cpp
+new file mode 100644
+index 0000000..2832c54
+--- /dev/null
++++ b/engine/vulkan/tests/hc_glue_test.cpp
+@@ -0,0 +1,132 @@
++// hc_glue_test.cpp - gates for hc_norm_gamma / hc_silu_split /
++// hc_mix_collapse / hc_combine vs double oracles (wubu_hc.c semantics)
++// at real shapes (D=2048, hc=4, hc_lr=256). Exit 0 = PASS all.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static uint32_t rng_state = 0x31f7u;
++static float rng_f() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (float)((rng_state >> 8) & 0xFFFFFF) / 16777216.0f * 2.0f - 1.0f;
++}
++static double worst_rel(const float* got, const double* want, size_t n, int* bad) {
++    double mx = 0.0;
++    for (size_t i = 0; i < n; ++i) if (std::fabs(want[i]) > mx) mx = std::fabs(want[i]);
++    double w = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        if (!std::isfinite(got[i])) ++*bad;
++        double r = std::fabs(got[i] - want[i]) / (std::fabs(want[i]) + 1e-3 * mx + 1e-9);
++        if (r > w) w = r;
++    }
++    return w;
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"hc_norm_gamma.comp", "hc_silu_split.comp", "hc_mix_collapse.comp", "hc_combine.comp"});
++    vk::Pipeline pnorm = ctx.pipeline(lib, "hc_norm_gamma");
++    vk::Pipeline psilu = ctx.pipeline(lib, "hc_silu_split");
++    vk::Pipeline pcoll = ctx.pipeline(lib, "hc_mix_collapse");
++    vk::Pipeline pcomb = ctx.pipeline(lib, "hc_combine");
++
++    const uint32_t D = 2048, HC = 4, LR = 256;
++    const float eps = 1e-6f;
++    int bad = 0;
++
++    // --- norm_gamma ---
++    {
++        std::vector<float> x((size_t)HC * D), g((size_t)HC * D);
++        for (auto& v : x) v = rng_f() * 3.0f;
++        for (auto& v : g) v = 1.0f + rng_f() * 0.5f;
++        vk::Buffer bx = ctx.alloc(x.size() * 4), bg = ctx.alloc(g.size() * 4), bo = ctx.alloc(x.size() * 4);
++        std::memcpy(bx.ptr, x.data(), x.size() * 4);
++        std::memcpy(bg.ptr, g.data(), g.size() * 4);
++        vk::Dispatch d; d.p = &pnorm;
++        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bo), vk::Arg::V(D), vk::Arg::V(eps)};
++        d.grid[0] = HC; d.tg[0] = 256;
++        ctx.run({d});
++        std::vector<double> want(x.size());
++        for (uint32_t s = 0; s < HC; ++s) {
++            double ss = 0.0;
++            for (uint32_t i = 0; i < D; ++i) ss += (double)x[s * D + i] * x[s * D + i];
++            double inv = 1.0 / std::sqrt(ss / D + eps);
++            for (uint32_t i = 0; i < D; ++i) want[s * D + i] = x[s * D + i] * inv * g[s * D + i];
++        }
++        double w = worst_rel(bo.as<float>(), want.data(), want.size(), &bad);
++        std::fprintf(stderr, "hc_norm_gamma worst=%.3g\n", w);
++        if (w > 1e-4) ++bad;
++    }
++    // --- silu_split ---
++    {
++        std::vector<float> lo(LR + HC);
++        for (auto& v : lo) v = rng_f() * 3.0f;
++        vk::Buffer blo = ctx.alloc(lo.size() * 4), binj = ctx.alloc(HC * 4);
++        std::memcpy(blo.ptr, lo.data(), lo.size() * 4);
++        vk::Dispatch d; d.p = &psilu;
++        d.args = {vk::Arg::B(blo), vk::Arg::B(binj), vk::Arg::V(LR), vk::Arg::V(HC)};
++        d.grid[0] = (LR + HC + 255) / 256; d.tg[0] = 256;
++        ctx.run({d});
++        std::vector<double> want(LR + HC);
++        for (uint32_t i = 0; i < LR; ++i) want[i] = lo[i] / (1.0 + std::exp(-(double)lo[i]));
++        double w = worst_rel(blo.as<float>(), want.data(), LR, &bad);
++        const float* gi = binj.as<float>();
++        for (uint32_t s = 0; s < HC; ++s)
++            if (std::fabs(gi[s] - lo[LR + s]) > 1e-6) { std::fprintf(stderr, "inject[%u] mismatch\n", s); ++bad; }
++        std::fprintf(stderr, "hc_silu_split worst=%.3g\n", w);
++        if (w > 1e-4) ++bad;
++    }
++    // --- collapse ---
++    {
++        std::vector<float> xn((size_t)HC * D), gate((size_t)HC * D);
++        for (auto& v : xn) v = rng_f();
++        for (auto& v : gate) v = rng_f() * 2.0f;
++        vk::Buffer bx = ctx.alloc(xn.size() * 4), bg = ctx.alloc(gate.size() * 4), bm = ctx.alloc(D * 4);
++        std::memcpy(bx.ptr, xn.data(), xn.size() * 4);
++        std::memcpy(bg.ptr, gate.data(), gate.size() * 4);
++        vk::Dispatch d; d.p = &pcoll;
++        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bm), vk::Arg::V(D), vk::Arg::V(HC)};
++        d.grid[0] = (D + 255) / 256; d.tg[0] = 256;
++        ctx.run({d});
++        std::vector<double> want(D, 0.0);
++        for (uint32_t s = 0; s < HC; ++s)
++            for (uint32_t i = 0; i < D; ++i)
++                want[i] += xn[s * D + i] / (1.0 + std::exp(-(double)gate[s * D + i]));
++        for (auto& v : want) v /= HC;
++        double w = worst_rel(bm.as<float>(), want.data(), D, &bad);
++        std::fprintf(stderr, "hc_mix_collapse worst=%.3g\n", w);
++        if (w > 1e-4) ++bad;
++    }
++    // --- combine (incl. zero-inject identity property) ---
++    for (int mode = 0; mode < 2; ++mode) {
++        std::vector<float> st((size_t)HC * D), blk(D), inj(HC);
++        for (auto& v : st) v = rng_f() * 2.0f;
++        for (auto& v : blk) v = rng_f();
++        for (auto& v : inj) v = mode == 0 ? 0.0f : rng_f() * 2.0f;
++        vk::Buffer bs = ctx.alloc(st.size() * 4), bb = ctx.alloc(blk.size() * 4), bi = ctx.alloc(inj.size() * 4);
++        std::memcpy(bs.ptr, st.data(), st.size() * 4);
++        std::memcpy(bb.ptr, blk.data(), blk.size() * 4);
++        std::memcpy(bi.ptr, inj.data(), inj.size() * 4);
++        vk::Dispatch d; d.p = &pcomb;
++        d.args = {vk::Arg::B(bs), vk::Arg::B(bb), vk::Arg::B(bi), vk::Arg::V(D), vk::Arg::V(HC)};
++        d.grid[0] = (HC * D + 255) / 256; d.tg[0] = 256;
++        ctx.run({d});
++        std::vector<double> want(st.size());
++        for (uint32_t s = 0; s < HC; ++s) {
++            double wgt = 2.0 / (1.0 + std::exp(-(double)inj[s]));
++            for (uint32_t i = 0; i < D; ++i) want[s * D + i] = st[s * D + i] + blk[i] * wgt;
++        }
++        double w = worst_rel(bs.as<float>(), want.data(), want.size(), &bad);
++        std::fprintf(stderr, "hc_combine mode=%d worst=%.3g\n", mode, w);
++        if (w > 1e-4) ++bad;
++    }
++    if (bad) return 1;
++    std::fprintf(stderr, "PASS hc_glue\n");
 +    return 0;
 +}
 diff --git a/engine/vulkan/tests/iq2s_mv_test.cpp b/engine/vulkan/tests/iq2s_mv_test.cpp
