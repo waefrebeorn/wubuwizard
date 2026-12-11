@@ -7435,7 +7435,7 @@ new file mode 100644
 index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..d3cb800 100644
+index 73e1762..681f845 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
 @@ -16,6 +16,8 @@
@@ -7997,7 +7997,18 @@ index 73e1762..d3cb800 100644
                  if (ch < i.heap_used.size()) i.heap_used[ch] += creq.size;
              }
              subs.push_back(cb);
-@@ -1861,6 +2184,9 @@ void Context::free(Buffer& b) {
+@@ -1462,7 +1785,9 @@ staged:
+             r.chunks = std::make_shared<std::vector<void*>>();
+             r.stride = cap;
+ 
+-            const VkDeviceSize stage = std::min<VkDeviceSize>(64ull << 20, (VkDeviceSize)cap);
++            VkDeviceSize stage = std::min<VkDeviceSize>(64ull << 20, (VkDeviceSize)cap);
++            if (const char* e = std::getenv("STRATA_VK_STAGE_MB"))
++                stage = std::min<VkDeviceSize>(((VkDeviceSize)std::max(1, std::atoi(e))) << 20, (VkDeviceSize)cap);
+             Buffer staging{};
+             VkCommandBuffer ucb = VK_NULL_HANDLE;
+             VkFence ufence = VK_NULL_HANDLE;
+@@ -1861,6 +2186,9 @@ void Context::free(Buffer& b) {
  
  void Context::transfer(const std::vector<Transfer>& ops) {
      Impl& i = *impl_;
@@ -8007,7 +8018,7 @@ index 73e1762..d3cb800 100644
      std::vector<const Transfer*> gpu;
      size_t staged = 0;
      for (const Transfer& t : ops) {
-@@ -1881,7 +2207,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1881,7 +2209,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      if (gpu.empty()) return;
  
      const bool own_stage = staged > xfer_stage_.bytes;
@@ -8026,7 +8037,7 @@ index 73e1762..d3cb800 100644
      // Chunked buffers (host mirror, split wrap) are one VkBuffer per piece; walk
      // [off, off+n) piece by piece with the same index rule as run_graph's resolve.
      auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
-@@ -1982,7 +2318,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1982,7 +2320,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      si.commandBufferCount = 1;
      si.pCommandBuffers = &cb;
      vk_check(vkQueueSubmit(i.queue, 1, &si, f), "transfer submit");
@@ -8036,7 +8047,7 @@ index 73e1762..d3cb800 100644
      vkDestroyFence(i.dev, f, nullptr);
      vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
      at = 0;
-@@ -1990,14 +2328,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1990,14 +2330,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
          if (t->kind == Transfer::Read) stage_rw(false, at, t->host_dst, t->n);
          if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
      }
@@ -8194,7 +8205,7 @@ index 73e1762..d3cb800 100644
  }
  
  int Context::compile(const std::vector<std::string>& files, const std::string& prelude,
-@@ -2285,7 +2764,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
+@@ -2285,7 +2766,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
              ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
      }
      ci.layout = p->layout;
@@ -8203,7 +8214,7 @@ index 73e1762..d3cb800 100644
               "vkCreateComputePipelines");
      Pipeline r; r.handle = p; r.name = fn;
      r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;
-@@ -2311,6 +2790,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
+@@ -2311,6 +2792,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
  }
  
  double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
@@ -8245,7 +8256,7 @@ index 73e1762..d3cb800 100644
      Recorded r = record_graph(ds, count);
      submit(r);
      return wait(r);
-@@ -2332,6 +2846,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2332,6 +2848,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
      vkBeginCommandBuffer(cb, &bi);
  
@@ -8260,7 +8271,7 @@ index 73e1762..d3cb800 100644
      // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
      // plus a COMPUTE_SHADER stamp after each; durations attribute to the
      // pipeline name after the fence.
-@@ -2365,6 +2887,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2365,6 +2889,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
              fatal("run_graph", "dispatch of unbound pipeline: " +
                                (d.p ? d.p->name : std::string("(null)")));
          require_fit(d);
@@ -8272,7 +8283,7 @@ index 73e1762..d3cb800 100644
          PipelineImpl* p = (PipelineImpl*)d.p->handle;
          if (d.barrier && k) {
              VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-@@ -2394,7 +2921,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2394,7 +2923,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          auto resolve = [](const Buffer* b, size_t off,
                            const BufferImpl*& impl, VkDeviceSize& local) {
              impl = (const BufferImpl*)b->handle;
@@ -8281,7 +8292,7 @@ index 73e1762..d3cb800 100644
              if (b->chunks && !b->chunks->empty()) {
                  size_t idx = b->stride ? off / b->stride : 0;
                  if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
-@@ -2473,13 +3000,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2473,13 +3002,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
                  key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
              }
              key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
@@ -8307,7 +8318,7 @@ index 73e1762..d3cb800 100644
              vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                      &dset, 0, nullptr);
          }
-@@ -2493,14 +3027,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2493,14 +3029,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          if (filltest) {
              for (const Arg& a : d.args)
                  if (a.buf) {
@@ -8335,7 +8346,7 @@ index 73e1762..d3cb800 100644
          else
              vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
          // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
-@@ -2538,10 +3081,57 @@ void Context::submit(Recorded& r) {
+@@ -2538,10 +3083,57 @@ void Context::submit(Recorded& r) {
      ++i.tapes_in_flight;
  }
  
@@ -8395,7 +8406,7 @@ index 73e1762..d3cb800 100644
      vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
      --i.tapes_in_flight;
      const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
-@@ -2552,9 +3142,13 @@ double Context::wait(Recorded& r) {
+@@ -2552,9 +3144,13 @@ double Context::wait(Recorded& r) {
                                ts.size() * sizeof(uint64_t), ts.data(),
                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
          const double period = i.props.limits.timestampPeriod;
@@ -8410,7 +8421,7 @@ index 73e1762..d3cb800 100644
          }
      }
      vkDestroyFence(i.dev, fence, nullptr);
-@@ -2563,6 +3157,31 @@ double Context::wait(Recorded& r) {
+@@ -2563,6 +3159,31 @@ double Context::wait(Recorded& r) {
      return gpu;
  }
  

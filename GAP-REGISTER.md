@@ -4017,3 +4017,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Decode pool anatomy (gen128 TIME_GRAPH): ink_moe_dn (situ) 1734.7ms n=12175, bf16_mv1 1444.9, gu_situ 1430.8, relpos_splitk 510.9.
 - Probe (env INK_VK_MOE_DNREG_DEC=1, homog_dn==20 layers -> p_moe_dn_reg + q8_act staging): dn_reg 425.0ms n=4224 (0.1006ms/disp) vs situ removed slice 588.8ms/10240 (0.0575ms/disp) = 1.75x SLOWER per dispatch; decode 21.3->21.0 tps; fp flips (306c537b..., lossy class). Probe removed.
 - Verdict: exact-class decode is at its probed local optimum: gu REG_DEC rejected #45, dn_reg@M1 rejected here, CM@M1 wins speed but is lossy-class (26.5 tps, fp 171bb79d). Changing the default tier = user call, not an optimization.
+
+## 2026-12-10 WAKEUP #60: staged-upload slice size WASH; startup at PCIe floor
+- STRATA_VK_STAGE_MB (default 64) A/B: wraps stamp 1.78s @64MB vs 1.77s @256MB. Submit-round-trip latency is NOT the wraps cost; ~9.8 GiB staged uploads at ~5.6 GB/s effective = PCIe transfer bound. (Parallel-upload attempt #53 also washed under H2D contention; with D2D pool the transfer floor is now isolated and confirmed.)
+- Warm startup budget (final shape): manifest+gguf-build 0.58 + vkCreateInstance 1.33 (0.03 with STRATA_VK_ICD pin) + model load 3.18 (sec1 ingest cum 0.59, expert ANON memcpy cum 1.22, wraps 1.76, D2D tail 0.19) + runner init 0.13 + teardown 0.53 (0 with STRATA_VK_FAST_EXIT=1). Only remaining overlap idea (sec1 conversions racing uploads ~0.3s) rejected on complexity/risk.
+- Decode/prefill exact-class at probed optima (#59); lossy tier flip remains a user call.
