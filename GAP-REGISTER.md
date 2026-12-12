@@ -4436,3 +4436,11 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 
 ### LEG162 (2026-12-12) - full kernel regression sweep: 12/12 PASS
 - q4k_mv, iq2xs_mv, iq3xxs_mv, q6k_mv_pk, q8_0_mv, ple (bf16_mv), bf16_gemm, q5_gemm, q8_gemm, iq2xxs_gemm, iq2xxs_mv, q4k_gemm all PASS after legs155-160 edits. No code change.
+
+### LEG163 (2026-12-12) - THE STRUCTURE CODED: persistent token-graph decode (Q4GRAPH+Q4ARENA=1)
+- vk_rt: record_graph(persistent) - CB without ONE_TIME_SUBMIT_BIT, resumittable after fence wait (submit allocates fresh fence; wait_keep harvests+resets: doorbell pattern). One 1407-dispatch tape recorded once, replayed per token: host writes only idbuf (token) + pos_buf per step, 1 sync/token.
+- Tape-safety rewrites (all bit-exact vs host paths): pos from SSBO (kv_store_g/qsa_attn_g/qsa_rope_norm_g clones, push pos dropped); embed broadcast via stream_bcast (was host memcpy); PLE hash+decode on GPU (ple_rows int64 hash ported from host constants, ple_embed 64-bit/row-filtered); PLE hist shift via ple_shift ASCENDING slot copies (descending cascades - caught by hist0=tok0nrm trace; ascending replicates memmove exactly).
+- PLE table (150M rows, 10.73GiB): host-mapped in 10x1.21GiB alloc_staging chunks, one ple_embed dispatch per chunk with row-range filter. Single 10.7GiB SSBO binding EXCEEDS maxStorageBufferRange -> garbage reads (32 NaN elems, fake 41.8 tok/s) - chunking is mandatory, not optional. ple_embed TIME_GRAPH 3.4us/dispatch.
+- Bugs found en route: DW() on un-uploaded tensor returns EMPTY buffer (operator[] insert) -> descriptor SEGV in record (PLE table deliberately skipped by upload loop); iq4nl_embed 32-bit byte offsets overflow at 4GiB table.
+- Result: graph+arena 30.7 tok/s, graph+arena+packed-Q6K 31.4 tok/s, both PASS bit-exact (last=653, full 31-token argmax sequence identical to host path; NOPLE graph also exact). vs full-arena non-graph 28.3: +2.4 tok/s = rec+submit elimination (~2.7ms/tok, matches leg146 ceiling). ~= hybrid+packed 31.5 champion (arena PCIe reads offset graph gains).
+- Honest bound: the structure alone (graphs) does not reach 104.7 on Vulkan - per-token GPU work at class limits (28ms) + arena PCIe latency dominate. CUDA Strata's 110 = graphs + PTX kernels + NVFP4 bytes together.
