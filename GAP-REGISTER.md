@@ -4334,3 +4334,7 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Interleaved x2: warm pfbench2 DMA 441.1/439.9 vs MEM 456.6/456.8 (-4%); cold pfbench DMA 216.8/208.8 vs MEM 160.4/159.3 (+33%, faulting-mmap reads + BAR writes interleave badly; DMA path faults into RAM stage). Warmup touches only 320MB of shard - cold edge likely real.
 - Verdict: kept env-gated, default memcpy (steady-state pages warm after first prefill; 93GB RAM holds the 17GB shard). Gate exact 4e-07 both paths.
 - State of the bar chase: prefill warm 456 / cold ~160-217 tok/s; decode hybrid-correct 30.6. Bar 775/104.7 remains the Dec-8 CUDA NVFP4 config (NVFP4 weights + CUDA graphs + PTX expdec); Vulkan GLSL ceiling measured across legs124-142: GEMM ~6.5-7 TFLOPS kernel peak, staging-bound prefill, GPU-busy-bound decode (~25ms/tok dense+expert at MV kernel rates).
+
+### LEG143 (2026-12-12) - split GU/DN staging, default on
+- Deferred miss staging now: memcpy GU+UP -> record missGU -> memcpy DN (overlaps GPU missGU+silu). Interleaved hybrid decode: 30.5/30.3 vs 29.9/30.0 tok/s (+1.3% consistent both pairs); prefill-mode gate exact 4e-07 with split on. Default on (Q4NO_SPLIT=1 opts out); DMA branch unaffected (split_done flag).
+- Bounded remaining decode budget: stage bubble ~5ms/tok shrinks by DN share only; GPU busy ~25ms/tok is the wall (MV kernel rates, dense+expert). Token-graph capture ceiling = rec ~1.9ms/tok (legs127/136 profiles) - not built. Speculative verify needs a draft source (none in this GGUF; suffix drafts = 0 accepts on random stream, leg138).
