@@ -4427,3 +4427,9 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Incumbent: WG/stream, scalar loads, x read twice (ss pass + write pass): 7.3us/dispatch.
 - Rewrite: two vec4 chunks/thread cached in registers across the reduction; scalar loops cover D>2048 and D%4 tail exactly (tail bounded <2048 to avoid double-count with oversize loop - caught in review before gate).
 - TIME_GRAPH: 19.7 -> 10.7ms/32tok (7.3->4.0us/dispatch). Decode trajectory identical (last=653), prefill relRMS 3.56e-07.
+
+### LEG161 (2026-12-12) - refreshed kernel table: all remaining cost at class limits/floors
+- Post leg158-160 TIME_GRAPH (hybrid+packed, 32tok): MV family 725/909ms (q4k 157, iq2xxs 149, iq2xs 125, q8_0 116, q6k_pk 101, logits 78, iq2s 63) - each at its format class rate (leg144/145/147/148/151/152 probes).
+- iq3xxs_mv 35us/dispatch exonerated: DN shape 2048x512 = 29us at iq2xs class rate (leg148 sweep 2048x512=36 Gelem/s) - small-shape latency floor, not a kernel defect.
+- moe_route 13.5us = bandwidth-real (2.2MB router @245GB/s). hc_* family at/below launch floor (1-2.3us). dot1_sig/fill_zero latency floor. gdn_step 30us = ntok=1 state-load latency (leg158).
+- No code change. Decode 30.9 tok/s this run; wall decomposition stands: GPU-at-class-limits + 3.7ms/tok staging link-bound bubble (leg153/154).
