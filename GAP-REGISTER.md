@@ -4412,3 +4412,8 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Q4PF_DMA2: staged via xqueue with GU/DN on separate xslots, consumer tapes wait xfer events at head (segment split at silu), no host spins. Gate exact (4.04e-07).
 - Interleaved pfbench2 x2: DMA2 441, DMA1 (host-spin) 432, memcpy 478 tok/s. DMA2 > DMA1 as designed but memcpy still wins: transfer_async_slot's host memcpy-to-RAM + DMA pipeline depth (1 layer lookahead) exposes transfer time; direct aperture memcpy at 10.8GB/s overlapped by per-set waits (leg155) is better.
 - DMA staging now measured inferior on FOUR paths (decode x2 legs128/133/153, prefill x2 legs142/157). Kept env-gated; memcpy+per-set waits is the prefill staging mechanism.
+
+### LEG158 (2026-12-12) - gdn_step cn-bounding + fused state pass: -20% kernel, exact
+- Kernel already chunkwise (C=16); at decode ntok=1 it computed all 16 chunk slots in Grams (16x16) and two separate full-C S0.k/S0.q dot passes. Bounded Grams to cn*cn, fused S0.k/S0.q into one cn-bound pass (one state-row load instead of two).
+- TIME_GRAPH: gdn_step 35.9 -> 28.7ms/32tok (38->30us/dispatch). Decode trajectory identical (last=653), prefill gate 4.04e-07. Prefill chunks (cn=16) unchanged by construction.
+- Remaining ~30us is state-row load latency + barriers at ntok=1 - floor for this structure.
