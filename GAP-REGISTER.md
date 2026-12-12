@@ -4351,3 +4351,9 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - RTX 5050 Laptop: 384 GB/s peak (128-bit GDDR7), 20 SMs. Raw stream-read probe (512MB, grid-stride uvec4): 278 GB/s sustained.
 - q4k_mv cold (70MB shape): 138.7 GB/s = warm rate (137-139) - NOT L2-flattered; instruction-issue bound in unpack math (~245 Gelem/s).
 - Unroll-2 (preload both blocks, textual duplication): parity PASS, cold 136.7 vs 139.4 - NO GAIN, rejected+parked (~/drv621/park145/). Note: a loop-carried s2-select formulation produced deterministic wrong results across 3 variants (bit-identical wrong output, narrowed to the select-loop structure; root cause unverified - possibly driver miscompile; textual duplication avoids it). Also: failed glslang leaves stale .spv silently - check exit code / rm pipeline.cache when iterating shaders.
+
+### LEG146 (2026-12-12) - token-graph replay analysis: BLOCKED by design, not built
+- Positional push sites in step areAz only 3 (qsa_rope_norm :543, kv_store :554, qsa_attn :558, attn layers il%4==3) - pos-in-buffer refactor would be small.
+- BUT tape segments flushed at :718/:851 contain expert dispatches whose slot assignments are host-decided per token (staging memcpy + batch_gu subsets). Replay would execute stale assignments. Capture requires the full device-side path (Slice A routing + arena copies in-graph via vkCmdCopyBuffer with host-fixed offsets) - components measured negative: Slice B extra-segment submits 18.3 tok/s (leg134), full arena 28.3 PCIe-bound (leg135).
+- Ceiling if it worked: rec+submit ~2.8ms/tok of 33ms wall (~+8%). Not built; revisit only if device-side staging is ever rebuilt.
+- Prefill drain removal (stage il+1 without drain_except_last): est. ceiling = staging floor 16.8GB@13.5GB/s = 1.24s vs current warm wall 1.12s (already overlapped below floor via attn overlap) - upside <= ~5-10%, race-validation burden high (pf buffer set reuse). Not built this round.
