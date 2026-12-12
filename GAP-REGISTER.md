@@ -4369,3 +4369,8 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Variant const-array grid (no shared staging): REJECTED at decode shapes (512x2048: 42 vs 152 Gelem/s) - dynamic const-array indexing goes to local memory. Shared staging vindicated (matches llama.cpp init_iq_shmem pattern).
 - Variant warp-per-row (32 thr/row, 1 gather/thread): parity PASS but REJECTED: 2048x512 78 vs 125, 512x512 54 vs 68 Gelem/s (per-thread byte_at loads lose get32 amortization). Parked ~/drv621/park148/.
 - Conclusion: expert MV cost at decode shapes is launch/latency-floor bound, not kernel-math bound. Remaining expert lever = fewer/larger dispatches (batching already in place for hits), not kernel rewrites.
+
+### LEG149 (2026-12-12) - allocator heap asymmetry: staging writes fast, GPU reads win aperture
+- memcpy probe (256MB, interleaved x2): ctx.alloc_staging (host-RAM heap) host-write 22.1 GB/s vs ctx.alloc (DEVICE_LOCAL|HOST_VISIBLE aperture) 10.8 GB/s. tests/memcpy_probe_test.cpp kept.
+- In-situ Q4PF_STAGING (pf expert buffers on staging heap): stage cumulative halves (1.91->0.99s at il=30 warm) BUT prefill collapses 458 -> 99-102 tok/s: GEMM waits explode 2.2 -> 15.8s (weight reads over PCIe, grouped-expert GEMMs lack reuse to amortize). REJECTED, kept env-gated-off with comment; default alloc() verified 458-460 interleaved.
+- Same asymmetry as leg135 (full arena PCIe-bound) from the other side: host-write speed and GPU-read speed rank heaps oppositely on this ReBAR laptop. Aperture is correct home for anything the GPU reads at GEMM rates.
