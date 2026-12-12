@@ -4394,3 +4394,9 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 ### LEG154 (2026-12-12) - parallel aperture memcpy flat: staging bubble is a hardware floor
 - memcpy_probe extended: 2/4/8 threads (spawn-per-batch and persistent-pool shapes) writing disjoint aperture quarters: 10.5-10.8 GB/s at every thread count = single-thread rate. Aperture write throughput is link/BAR-bound, not CPU-bound. Threaded staging REJECTED by measurement (not built).
 - Staging bubble (3.7ms/tok, leg153) closure: memcpy 10.8 link-bound + DMA per-op overhead (19.6 tok/s x3) + staging-heap GPU-read collapse (leg149) + NT stores flat (leg141) = bubble is a hardware floor for host-staged experts on this stack. Remaining theoretical recovery needs in-graph device-side copies (arena reads measured slower, leg135) or CUDA-graph-class replay (leg146 blocked design).
+
+### LEG155 (2026-12-12) - prefill per-set segment waits: +3.8% safe (477 tok/s), exact-size pf sets
+- Probe first: Q4PF_NODRAIN (skip drains, races) pfbench2 498 vs 460 tok/s (+8.5% ceiling, wrong results).
+- 3 rotating sets alone: FLAT (455-458) - drain wait itself, not set availability, was the cost; oversized 192/128MiB constants also starved aperture quota (~7GB) at 3 sets (273 tok/s heap fallback) -> exact-size allocs (g=u=86MB, d=103MB max over layers).
+- Safe build: per-set last-consumer segment tracking (seq in Pend + set_seg_seq[3]); staging sites wait_set() via NEW vk_rt fence_wait() (non-consuming fence wait; wait_keep recycles fence -> later wait() null-deref SEGV - found by backtrace, fixed by fence_wait). 1305 drain -> pending>8 throttle.
+- Result: pfbench2 477.3 tok/s CORRECT (last=71) = unsafe ceiling (478.2), gate tok1 relRMS 4.04e-07 exact. 2-set fallback (Q4PF2SETS) equally fast (475) post-wait_set. Decode unaffected (28.2/31.2 PASS).
