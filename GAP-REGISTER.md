@@ -4380,3 +4380,8 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Launch floor probe (tests/launch_floor_test.cpp): sync dispatch 123us (ctx.run overhead, unused in decode path); back-to-back tape 1.84us/dispatch incl tiny exec. ~1690 disp/tok -> fusion ceiling ~+4%.
 ### LEG151 (2026-12-12) - packed-planar Q5_K logits REJECTED (correct but slower)
 - q5k_logits_pk (16 rows/WG, uvec4 packed loads, float-exact): AB gate vs incumbent+oracle PASS (tests/q5k_logits_ab_test.cpp; debug found nibble-shift bug 0/4/8/12 vs correct 0/8/16/24). In-situ TIME_GRAPH: 81.6ms vs incumbent 77.6ms per 32 tok - SLOWER. Warp-per-row byte form wins for Q5K (QH bit-extract cost dominates packed form). Kept env-gated off (Q5K_PACKED); default trajectory unchanged (279/653 verified).
+
+### LEG152 (2026-12-12) - q8_0_mv shape sweep: kernel healthy, no action
+- Tape sweep (warm, stable x2): 8192x2048 246-252 GB/s (near 278 stream ceiling), 2048x2048 244, 512x2048 166, 256x2048 139, 64x2048 3us latency floor. First-run-after-idle sweep shapes read up to 16x low (clock ramp persists despite warmup tapes - GPU drops clocks between test phases; always rerun sweep twice and take run 2).
+- q8_0_mv's 115ms/32tok in TIME_GRAPH is mostly real work on large shapes (hc/router projections), small-shape floor waste <= ~0.7ms/tok. No kernel action.
+- Decode budget now fully attributed: GPU 28.4ms/tok (MV-at-class-limits + gdn_step serial recurrence + logits bandwidth) + ~4.7ms host gaps of 33.1ms wall. Byte floor at stream rate: ~2.15GB/tok weights -> 7.7ms theoretical; remaining gap is kernel issue/latency rates already probed to their class limits (leg137/144/145/147/148/151/152).
