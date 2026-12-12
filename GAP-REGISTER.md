@@ -4400,3 +4400,10 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - 3 rotating sets alone: FLAT (455-458) - drain wait itself, not set availability, was the cost; oversized 192/128MiB constants also starved aperture quota (~7GB) at 3 sets (273 tok/s heap fallback) -> exact-size allocs (g=u=86MB, d=103MB max over layers).
 - Safe build: per-set last-consumer segment tracking (seq in Pend + set_seg_seq[3]); staging sites wait_set() via NEW vk_rt fence_wait() (non-consuming fence wait; wait_keep recycles fence -> later wait() null-deref SEGV - found by backtrace, fixed by fence_wait). 1305 drain -> pending>8 throttle.
 - Result: pfbench2 477.3 tok/s CORRECT (last=71) = unsafe ceiling (478.2), gate tok1 relRMS 4.04e-07 exact. 2-set fallback (Q4PF2SETS) equally fast (475) post-wait_set. Decode unaffected (28.2/31.2 PASS).
+
+### LEG156 (2026-12-12) - cold prefill prefetch: madvise/readahead inert, explicit reads not worth it
+- Cold baseline (drop_caches): skeleton 13.6s vs 3.1s warm. Root: whole-tensor staging faults 11GB of expert ranges (mostly unused experts) at ~1GB/s effective single-thread fault rate.
+- MADV_WILLNEED (mode1): block returns in 3ms, skeleton 13.6s unchanged (async readahead doesn't populate in time).
+- Parallel readahead(2) x4 (mode2): 13.2s unchanged.
+- Explicit parallel pread x4 (mode3): block 6.45s, skeleton 5.0s - net cold save ~2s but +6.5s init cold (+~0.5s warm). REJECTED as default; kept env-gated (Q4FADVISE=1/2/23, default off).
+- Structural cold fix would be subset-only expert staging for prefill (decode-pool-style) - conflicts with whole-tensor GEMM layout; not built (warm path is the measured operating point; cold-after-drop_caches is worst-case artificial).
