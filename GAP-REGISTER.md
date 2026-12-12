@@ -4322,3 +4322,9 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Slice B with fix: 18.3 tok/s PASS last=653 (correct now, still rejected: submit backpressure).
 - LEG138 (Q4SPEC via prefill): 0 accepts, 3.0 tok/s - verify-via-prefill structurally dead (~1s/batch). Removed.
 - LEG139 (arena prefill): pfbench2 101.9 vs 456.0 - staged memcpy amortizes at M=512, arena PCIe latency per row loses. Reverted (its gate dec=0 was actually the leg136 DN bug, not leg139).
+
+### LEG140-141 (2026-12-12) - admission threshold + NT staging both flat
+- LEG140: Q4ARENA_ADMIT sweep (valid build; first sweep was stale-binary invalid - build error hidden in grep): ADMIT=1/2/3/255 -> 30.4/30.5/30.1/30.4 tok/s. Flat. Knob kept (default 1).
+- LEG141: NT-store (SSE2 _mm_stream_si128) prefill staging vs memcpy interleaved x2: 453.6/454.9 vs 456.6/456.1 tok/s warm. Flat - plain memcpy already saturates BAR write-combining; source mmap reads or link is the limit. Removed.
+- Prefill anatomy (PF_PHASE warm): wall 1.12s; staging memcpy total ~1.25s (16.8GB whole-tensor GU+DN x40 @13.5GB/s) overlapped w/ attn 0.50s + GEMM. Staging-bound. pfbench (cold) 162 tok/s vs pfbench2 (warm replay) 456 - page faults + pipeline compiles in cold number.
+- Next lever queued: prefill DMA staging via xqueue (vk_rt transfer queue exists) - 20GB/s copy engine overlapped with compute queue, vs 13.5GB/s CPU memcpy. Decode DMA rejected legs128/133 (small copies, poll serialization) but prefill copies are 140MB bulk.
