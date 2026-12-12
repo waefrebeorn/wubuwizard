@@ -4363,3 +4363,9 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - q4k_mv_idot + q8_act32 probe: cold 234.6 GB/s vs float 138.7 (+69%), parity vs float oracle max_rel 3.8e-2 (int8-act quant noise, expected).
 - In-situ Q4IDOT=1 REJECTED: hybrid 30.3/30.1 vs 30.5/30.4, baseline 27.5 vs 29.3 (interleaved). Per-gemv quantize dispatches (~280/token, same activation often feeding 3 GEMVs uncached) cost as much as the kernel saves: Q4K dense GPU saving ~1.6ms/tok vs ~1.8ms quantize+rec. Also relRMS 0.004-0.027 vs prefill (argmax exact all tokens) - breaks the 4e-07 bit-exact gate for no net gain. Kept env-gated off; default gate verified exact post-wiring.
 - Revisit only with activation-versioned quantize caching (quantize once per producer) AND acceptance of quant-noise decode.
+
+### LEG148 (2026-12-12) - IQ2_XS MV small-shape study: incumbent stands
+- Tape-amortized shape sweep (incumbent iq2xs_mv): 512x2048 152, 2048x512 125, 512x512 68, 8192x2048 294 Gelem/s. Per-element rate at big shapes matches q4k_mv (instruction-bound, not bandwidth); small shapes lose to launch/latency floor + occupancy. WARNING: sync-run timing (ctx.run) overstates by up to 13x at these sizes; first sweep shape after idle reads ~10x low (clock ramp) - warmup tapes insufficient after idle.
+- Variant const-array grid (no shared staging): REJECTED at decode shapes (512x2048: 42 vs 152 Gelem/s) - dynamic const-array indexing goes to local memory. Shared staging vindicated (matches llama.cpp init_iq_shmem pattern).
+- Variant warp-per-row (32 thr/row, 1 gather/thread): parity PASS but REJECTED: 2048x512 78 vs 125, 512x512 54 vs 68 Gelem/s (per-thread byte_at loads lose get32 amortization). Parked ~/drv621/park148/.
+- Conclusion: expert MV cost at decode shapes is launch/latency-floor bound, not kernel-math bound. Remaining expert lever = fewer/larger dispatches (batching already in place for hits), not kernel rewrites.
