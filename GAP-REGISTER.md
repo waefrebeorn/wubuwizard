@@ -4374,3 +4374,9 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - memcpy probe (256MB, interleaved x2): ctx.alloc_staging (host-RAM heap) host-write 22.1 GB/s vs ctx.alloc (DEVICE_LOCAL|HOST_VISIBLE aperture) 10.8 GB/s. tests/memcpy_probe_test.cpp kept.
 - In-situ Q4PF_STAGING (pf expert buffers on staging heap): stage cumulative halves (1.91->0.99s at il=30 warm) BUT prefill collapses 458 -> 99-102 tok/s: GEMM waits explode 2.2 -> 15.8s (weight reads over PCIe, grouped-expert GEMMs lack reuse to amortize). REJECTED, kept env-gated-off with comment; default alloc() verified 458-460 interleaved.
 - Same asymmetry as leg135 (full arena PCIe-bound) from the other side: host-write speed and GPU-read speed rank heaps oppositely on this ReBAR laptop. Aperture is correct home for anything the GPU reads at GEMM rates.
+
+### LEG150 (2026-12-12) - per-kernel GPU breakdown + launch floor
+- STRATA_VK_TIME_GRAPH per-dispatch table (hybrid+packed config, 32 tok): GPU busy 909ms = 28.4ms/tok of 33.1 wall. MV family 75%: q4k_mv 157ms, iq2xxs_mv 126, q8_0_mv 115 (8704 disp!), iq2xs_mv 113, q6k_mv_pk 101, q5k_logits 78 (1 disp/tok, 2.4ms), iq2s_mv 63, gdn_step 37 (38us/disp, serial chunk recurrence - hard floor), bf16_mv 26.
+- Launch floor probe (tests/launch_floor_test.cpp): sync dispatch 123us (ctx.run overhead, unused in decode path); back-to-back tape 1.84us/dispatch incl tiny exec. ~1690 disp/tok -> fusion ceiling ~+4%.
+### LEG151 (2026-12-12) - packed-planar Q5_K logits REJECTED (correct but slower)
+- q5k_logits_pk (16 rows/WG, uvec4 packed loads, float-exact): AB gate vs incumbent+oracle PASS (tests/q5k_logits_ab_test.cpp; debug found nibble-shift bug 0/4/8/12 vs correct 0/8/16/24). In-situ TIME_GRAPH: 81.6ms vs incumbent 77.6ms per 32 tok - SLOWER. Warp-per-row byte form wins for Q5K (QH bit-extract cost dominates packed form). Kept env-gated off (Q5K_PACKED); default trajectory unchanged (279/653 verified).
