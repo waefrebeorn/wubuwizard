@@ -4385,3 +4385,8 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Tape sweep (warm, stable x2): 8192x2048 246-252 GB/s (near 278 stream ceiling), 2048x2048 244, 512x2048 166, 256x2048 139, 64x2048 3us latency floor. First-run-after-idle sweep shapes read up to 16x low (clock ramp persists despite warmup tapes - GPU drops clocks between test phases; always rerun sweep twice and take run 2).
 - q8_0_mv's 115ms/32tok in TIME_GRAPH is mostly real work on large shapes (hc/router projections), small-shape floor waste <= ~0.7ms/tok. No kernel action.
 - Decode budget now fully attributed: GPU 28.4ms/tok (MV-at-class-limits + gdn_step serial recurrence + logits bandwidth) + ~4.7ms host gaps of 33.1ms wall. Byte floor at stream rate: ~2.15GB/tok weights -> 7.7ms theoretical; remaining gap is kernel issue/latency rates already probed to their class limits (leg137/144/145/147/148/151/152).
+
+### LEG153 (2026-12-12) - staging bubble sized (3.7ms/tok); DMA recovery dead 3rd time
+- Q4SKIPSTAGE probe (skip miss-staging memcpy, results wrong by design): hybrid decode 34.0-34.1 vs 30.2-30.4 tok/s interleaved -> exposed staging bubble = 3.7ms/tok (host memcpy NOT runnable during GPU hits: GU memcpy 0.46ms/layer > hitGU exec). Ceiling if staging were free+async: ~34 tok/s.
+- Q4STAGE_DMA retest (current stack, pool device-local + pre_wait): 19.6 tok/s, stage cumulative 24ms/tok. DMA decode staging measured dead at legs 128 (16.7), 133 (17.3), 153 (19.6) vs mapped memcpy 29-34. transfer_async_slot per-op host overhead (~960 ops/tok) is the killer, not PCIe bandwidth. No 4th attempt; memcpy+split (leg143) remains the staging mechanism.
+- Q4SKIPSTAGE kept env-gated (probe only; default path verified exact after wiring).
