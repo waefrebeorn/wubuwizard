@@ -4407,3 +4407,8 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Parallel readahead(2) x4 (mode2): 13.2s unchanged.
 - Explicit parallel pread x4 (mode3): block 6.45s, skeleton 5.0s - net cold save ~2s but +6.5s init cold (+~0.5s warm). REJECTED as default; kept env-gated (Q4FADVISE=1/2/23, default off).
 - Structural cold fix would be subset-only expert staging for prefill (decode-pool-style) - conflicts with whole-tensor GEMM layout; not built (warm path is the measured operating point; cold-after-drop_caches is worst-case artificial).
+
+### LEG157 (2026-12-12) - prefill DMA2 (async + tape pre_wait) still loses to memcpy
+- Q4PF_DMA2: staged via xqueue with GU/DN on separate xslots, consumer tapes wait xfer events at head (segment split at silu), no host spins. Gate exact (4.04e-07).
+- Interleaved pfbench2 x2: DMA2 441, DMA1 (host-spin) 432, memcpy 478 tok/s. DMA2 > DMA1 as designed but memcpy still wins: transfer_async_slot's host memcpy-to-RAM + DMA pipeline depth (1 layer lookahead) exposes transfer time; direct aperture memcpy at 10.8GB/s overlapped by per-set waits (leg155) is better.
+- DMA staging now measured inferior on FOUR paths (decode x2 legs128/133/153, prefill x2 legs142/157). Kept env-gated; memcpy+per-set waits is the prefill staging mechanism.
