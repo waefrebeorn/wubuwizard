@@ -4417,3 +4417,8 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Kernel already chunkwise (C=16); at decode ntok=1 it computed all 16 chunk slots in Grams (16x16) and two separate full-C S0.k/S0.q dot passes. Bounded Grams to cn*cn, fused S0.k/S0.q into one cn-bound pass (one state-row load instead of two).
 - TIME_GRAPH: gdn_step 35.9 -> 28.7ms/32tok (38->30us/dispatch). Decode trajectory identical (last=653), prefill gate 4.04e-07. Prefill chunks (cn=16) unchanged by construction.
 - Remaining ~30us is state-row load latency + barriers at ntok=1 - floor for this structure.
+
+### LEG159 (2026-12-12) - bf16_mv rewrite: -65% kernel (thread-per-row scalar -> q4k-style)
+- Incumbent: thread-per-row, branchy bf16_at per element, dependent FMA chain: 406us/dispatch for PLE key[2048x8192]+value[2048x2048] bf16 (41.5MB/tok) = ~51GB/s.
+- Rewrite: 16 rows/WG256, 16 threads/row striding vec4 chunks, branchless bf16 pair unpack, q4k-style shared reduction. Grid formulas updated at both runner sites (gemv + batched prefill); ple_test grid fixed.
+- TIME_GRAPH: 26 -> 9.0ms/32tok (406->140us/dispatch, ~148GB/s class). ple_test bf16_mv worst 3e-05 PASS; runner decode trajectory identical (279/653), prefill relRMS 3.96e-07 (reassociation noise, gate 1e-4). Decode interleaved 31.5-31.7 tok/s hybrid+packed.
