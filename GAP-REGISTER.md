@@ -4422,3 +4422,8 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Incumbent: thread-per-row, branchy bf16_at per element, dependent FMA chain: 406us/dispatch for PLE key[2048x8192]+value[2048x2048] bf16 (41.5MB/tok) = ~51GB/s.
 - Rewrite: 16 rows/WG256, 16 threads/row striding vec4 chunks, branchless bf16 pair unpack, q4k-style shared reduction. Grid formulas updated at both runner sites (gemv + batched prefill); ple_test grid fixed.
 - TIME_GRAPH: 26 -> 9.0ms/32tok (406->140us/dispatch, ~148GB/s class). ple_test bf16_mv worst 3e-05 PASS; runner decode trajectory identical (279/653), prefill relRMS 3.96e-07 (reassociation noise, gate 1e-4). Decode interleaved 31.5-31.7 tok/s hybrid+packed.
+
+### LEG160 (2026-12-12) - hc_norm_gamma vec4+register-cache rewrite: -46% kernel, exact
+- Incumbent: WG/stream, scalar loads, x read twice (ss pass + write pass): 7.3us/dispatch.
+- Rewrite: two vec4 chunks/thread cached in registers across the reduction; scalar loops cover D>2048 and D%4 tail exactly (tail bounded <2048 to avoid double-count with oversize loop - caught in review before gate).
+- TIME_GRAPH: 19.7 -> 10.7ms/32tok (7.3->4.0us/dispatch). Decode trajectory identical (last=653), prefill relRMS 3.56e-07.
