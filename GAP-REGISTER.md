@@ -4433,3 +4433,6 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - iq3xxs_mv 35us/dispatch exonerated: DN shape 2048x512 = 29us at iq2xs class rate (leg148 sweep 2048x512=36 Gelem/s) - small-shape latency floor, not a kernel defect.
 - moe_route 13.5us = bandwidth-real (2.2MB router @245GB/s). hc_* family at/below launch floor (1-2.3us). dot1_sig/fill_zero latency floor. gdn_step 30us = ntok=1 state-load latency (leg158).
 - No code change. Decode 30.9 tok/s this run; wall decomposition stands: GPU-at-class-limits + 3.7ms/tok staging link-bound bubble (leg153/154).
+
+### LEG162 (2026-12-12) - full kernel regression sweep: 12/12 PASS
+- q4k_mv, iq2xs_mv, iq3xxs_mv, q6k_mv_pk, q8_0_mv, ple (bf16_mv), bf16_gemm, q5_gemm, q8_gemm, iq2xxs_gemm, iq2xxs_mv, q4k_gemm all PASS after legs155-160 edits. No code change.
