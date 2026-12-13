@@ -4561,3 +4561,6 @@ Fused silu+transpose bit-exact & 1.22x standalone; default-off in runner (Q4SILU
 ## LEG198 — cm2_q8 clamp+oscale kept in shader, widening rejected — strata (see git log)
 Scaled Q8 shapes stay on q8_gemm. SKIPSTAGE ceiling 737 vs 642: exposed staging ~95 tok/s.
 Next: resident-experts arena (Strata architecture), staged behind env.
+
+## LEG199 — resident experts shipped — strata (see git log)
+Arena 2.64GB (RES4: 25% experts pinned + compact stage sets), lazy pool + pf-set skip made it fit heap0. GGUF ~652 interleaved, pack 528.9, gates exact. Remaining exposed staging ~80 tok/s (358MB/layer still staged); RES2 needs +1.3GB heap (blocker: driver heap budget on shared laptop).
