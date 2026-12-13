@@ -4557,3 +4557,7 @@ GGUF ~640. Next candidates: scaled-Q8 cm2 (q8_gemm 59ms TG), WY-chunked GDN port
 
 ## LEG194 — silu_tpose probe PASS, in-situ rejected-default — strata (see git log)
 Fused silu+transpose bit-exact & 1.22x standalone; default-off in runner (Q4SILU_TPOSE opt-in).
+
+## LEG198 — cm2_q8 clamp+oscale kept in shader, widening rejected — strata (see git log)
+Scaled Q8 shapes stay on q8_gemm. SKIPSTAGE ceiling 737 vs 642: exposed staging ~95 tok/s.
+Next: resident-experts arena (Strata architecture), staged behind env.
