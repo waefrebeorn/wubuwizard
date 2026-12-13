@@ -4548,3 +4548,6 @@ GU16+GU17 cm2 shipped default-on: GGUF 588.6->607.2 interleaved-verified, pack 5
 
 ## LEG191 — cm2_iq3xxs_b DN18 + GU22: expert matrix complete — strata (see git log)
 All 40 layers' experts now cm2 grouped (GU16/17/22 + DN17/22/18): GGUF pfbench2 626.9 (from 573.7 pre-cm2iq, 528 pre-DMA2). Pack 523.4. Lesson: block structs must be packed-exact (uint32 member pads SSBO stride 98->100 silently). Remaining TG consumers: gdn_step, qsa_attn, dense cm2_q4k/q6k/q5k, q8_gemm scaled shapes.
+
+## LEG192 — grouped cm2 TK256 — strata (see git log)
+In-situ tile sweep: TK256 beats TK64 +2.3% interleaved (640.7/642.0 vs 625.8/627.4); TN64 confirmed. GGUF 641.3. Note cst TK was 64 since leg187 (probe used 256 — in-situ optimum same after all, at full slice counts).
