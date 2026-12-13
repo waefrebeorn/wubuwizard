@@ -4539,3 +4539,6 @@ Type matrix measured: GU16/DN17 x24 (il0-23), GU17/DN22 x8, GU22/DN18 x8 — GU/
 
 ## LEG188 — cm2_iq2xxs_b probe + slices32 bound fix — strata (see git log)
 Slices32 max = 256+NP/32 (384), not 256: leg187 grid.y/alloc truncated+overflowed (intermittent last=489 root cause, together with the 8->16B alloc). Fixed. GU16 cm2 (dequantFuncIQ2_XXS verbatim): TG -46ms/2pass, wall wash -> default-off Q4CM2GU_ON. sort32 gtab .z=xstart32/.w=xstart16 + spec10 XSEL (GU in=16-layout, DN in=32-layout when GU on). Pack aperture lesson: eager pf_egu32/euu32+e enlarged incumbents cost pack 518->308; lazy alloc restored. GGUF 581.5, pack 518.6.
+
+## LEG189 — cm2_iq2s_b DN22 — strata (see git log)
+IQ2_S grouped cm2 shipped for DN22 (il24-31): GGUF 581.5->588.6, pack 522.0, gates exact. Remaining expert cm2: GU22+DN18 (il32-39) need IQ3_XXS probe; GU17 (il24-31) needs layout partner DN22-now-cm2 (GU17 cm2 = cm2_iq2b with xstart16, writes 32-layout feeding DN22's xstart... DN22 reads .w=16 currently; GU17 cm2 + DN22 cm2 would need DN XSEL=0/.z — same pattern as GU16/DN17, opt-in candidate).
