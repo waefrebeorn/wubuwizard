@@ -4530,3 +4530,6 @@ Research: PR #12767 (RTX3090 Q8_0 pp512 coopmat2 4329 vs int-dot 1895 tok/s), PR
 
 ## LEG185 — DMA2 staging default-on (GGUF mode) — strata de42e78
 PF_PHASE measurement: host staging memcpy = 0.62s of 0.64s wall (layers 0-30 pass2) — prefill is memcpy-throughput-bound on the 10.8 GB/s aperture heap now that cm2 legs shrank GPU compute. Re-test of leg142/157 DMA paths: DMA1 (Q4PF_DMA) WRONG last=82 + 458 tok/s (retired); DMA2 (Q4PF_DMA2, pinned slot + copy-engine + tape pre_wait) 557.1/559.1/557.3 last=71 x3 GGUF (+6% over memcpy 528) but pack_mode 457.4 vs memcpy 515.4 (-11%). Shipped: DMA2 default-on iff !pack_mode && !Q4PF_MEMCPY; Q4PF_DMA2 forces either mode; alloc-site predicate kept in sync. Pack default verified 515.4 last=71; GGUF decode 31.0 last=653, gate argmax exact.
+
+## LEG186 — pfsets default 2 — strata (see git log)
+Staging pipeline depth probe: pfsets=2 beats 3 under DMA2 (576.6-577.1 vs 557-561, x3 correct), pack neutral (514.6-516.0), GGUF-memcpy mildly worse (522 vs 528, non-default path). SETS=4 SEGFAULT (pf_expg/u/d fixed [3] arrays overflowed) -> Q4PFSETS clamped [2,3]; SETS=1 wrong (last=0, leg155 waits assume >=2). Default now 2, Q4PF2SETS retired.
