@@ -4567,3 +4567,6 @@ Arena 2.64GB (RES4: 25% experts pinned + compact stage sets), lazy pool + pf-set
 
 ## LEG200 — GDN cm2 shipped — strata (see git log)
 ggml PR#30207 gated_delta_net_cm2 ported (BF16 hi/lo). GGUF 679 tok/s. PF_TG unknown yet; next TG leaders: expert cm2 GU16/q4k/iq2b. Bar 775/104.7: pf 679 (gap 96), decode ~29 (gap 76).
+
+## LEG201 — TK retune — strata (see git log)
+Dense TK64 + grouped TK128 defaults. GGUF ~713 tok/s, pack 536. SKIPSTAGE ceiling was 749.8@679-state; recheck next. Bar 775: gap ~62 tok/s (~60ms). Next candidates: FA cm2 port (qsa_attn TG 81ms), register-pipelined K-loop, decode staging overhaul (decode bar 104.7 vs ~29).
