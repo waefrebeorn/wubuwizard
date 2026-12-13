@@ -4542,3 +4542,6 @@ Slices32 max = 256+NP/32 (384), not 256: leg187 grid.y/alloc truncated+overflowe
 
 ## LEG189 — cm2_iq2s_b DN22 — strata (see git log)
 IQ2_S grouped cm2 shipped for DN22 (il24-31): GGUF 581.5->588.6, pack 522.0, gates exact. Remaining expert cm2: GU22+DN18 (il32-39) need IQ3_XXS probe; GU17 (il24-31) needs layout partner DN22-now-cm2 (GU17 cm2 = cm2_iq2b with xstart16, writes 32-layout feeding DN22's xstart... DN22 reads .w=16 currently; GU17 cm2 + DN22 cm2 would need DN XSEL=0/.z — same pattern as GU16/DN17, opt-in candidate).
+
+## LEG190 — GU cm2 default-on — strata (see git log)
+GU16+GU17 cm2 shipped default-on: GGUF 588.6->607.2 interleaved-verified, pack 523.4. Remaining: GU22+DN18 (il32-39) need IQ3_XXS cm2 probe (prize iq2s_gemm GU22 125.7ms + iq3xxs_gemm DN18 46.3ms TG/2pass).
