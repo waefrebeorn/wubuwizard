@@ -4456,3 +4456,8 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Research: llama PR #10296 (vec loads/bit-twiddle, +1-2%), #11081 scale caching NOT for Q4_K (complicated packing, slower), issue #10982 Metal-style MV (+7% gen q4_0/q8_0), Bolz Vulkanised-2026 fusion notes. Our incumbent already vec4-x + uvec4-header; suspect = serial FMA chain on single accumulator (dot() latency bound).
 - Probe (q4k_mv_sa): split acc by k parity (acc/acc1, ternary qv select): parity PASS 2.02e-06, 157.3-159.4 warm / 155.7-156.6 cold vs incumbent interleaved 137.5-138.5 / 138.7-138.9. 4-way split WORSE (146.6-149.2, register pressure). 2-way integrated into q4k_mv.comp.
 - In-situ: default decode 30.6 tok/s (was 29.2), graph+packed 31.2 (noise-flat), prefill gate 3.63e-07, last=653 exact everywhere.
+
+### LEG166 (2026-12-12) - split-accumulator does NOT transfer: iq2xxs_mv + q5k_logits rejected
+- iq2xxs_mv h-split probe: parity PASS 1.24e-06 but 60.5-61.0 GB/s vs incumbent interleaved 67.2-69.3 GB/s (4096x2048 batched) - REJECTED (gather-math latency already hides FMA chain; extra register). Probe comp removed from tree (transform: acc+=ga-term -> acc, acc+=gb-term -> acc1, red=acc+acc1).
+- q5k_logits lo/hi split in-situ TIME_GRAPH: 76.4 vs 77.4 ms/32tok baseline (noise) - REVERTED (byte_at scalar loads dominate; warp-per-row is load-latency bound, not FMA-chain bound). Incumbent restored byte-identical via git checkout.
+- q4k_mv was special: vec4 dot() chain with tiny per-dot math -> latency exposed. Lesson: split-acc only where dot-chain >> surrounding math.
