@@ -4573,3 +4573,6 @@ Dense TK64 + grouped TK128 defaults. GGUF ~713 tok/s, pack 536. SKIPSTAGE ceilin
 
 ## LEG202 — heap reclaim + RES3 — strata (see git log)
 Dead pf_pval/pf_pidx (508MiB) removed, pf_edn2 (268MiB) lazy under cm2 DN. RES3 default fits (3.35GiB arena), interleaved 731 vs 719 RES4. Mirrored-arena fallback guard (Context::mirrored) -> pf sets restore; RES2 now falls back correct 658.6 instead of wrong 349. GGUF 732.7, pack 535.6. Bar 775: gap ~42 tok/s (~40ms). SKIPSTAGE ceiling 811.5 @713-state. Next: FA cm2 port (qsa_attn TG 83ms), kernel TG leaders cm2_iq2xxs_b 176ms/cm2_iq2b 136ms, decode overhaul (bar 104.7 vs ~29).
+
+## LEG203 — FA cm2 — strata (see git log)
+ggml flash_attn_cm2 port default-on (guarded shapes), qsa_gate epilogue. Probe relRMS 3.4e-4. GGUF 769.5 vs 733. Bar 775: gap ~6 tok/s (~5ms). TG leaders now expert cm2 (iq2xxs_b 191ms TG). SKIPSTAGE ceiling recheck next; decode bar 104.7 vs ~29 remains the big gap.
