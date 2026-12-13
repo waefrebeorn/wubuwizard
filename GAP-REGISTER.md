@@ -4570,3 +4570,6 @@ ggml PR#30207 gated_delta_net_cm2 ported (BF16 hi/lo). GGUF 679 tok/s. PF_TG unk
 
 ## LEG201 — TK retune — strata (see git log)
 Dense TK64 + grouped TK128 defaults. GGUF ~713 tok/s, pack 536. SKIPSTAGE ceiling was 749.8@679-state; recheck next. Bar 775: gap ~62 tok/s (~60ms). Next candidates: FA cm2 port (qsa_attn TG 81ms), register-pipelined K-loop, decode staging overhaul (decode bar 104.7 vs ~29).
+
+## LEG202 — heap reclaim + RES3 — strata (see git log)
+Dead pf_pval/pf_pidx (508MiB) removed, pf_edn2 (268MiB) lazy under cm2 DN. RES3 default fits (3.35GiB arena), interleaved 731 vs 719 RES4. Mirrored-arena fallback guard (Context::mirrored) -> pf sets restore; RES2 now falls back correct 658.6 instead of wrong 349. GGUF 732.7, pack 535.6. Bar 775: gap ~42 tok/s (~40ms). SKIPSTAGE ceiling 811.5 @713-state. Next: FA cm2 port (qsa_attn TG 83ms), kernel TG leaders cm2_iq2xxs_b 176ms/cm2_iq2b 136ms, decode overhaul (bar 104.7 vs ~29).
