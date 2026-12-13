@@ -4461,3 +4461,6 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - iq2xxs_mv h-split probe: parity PASS 1.24e-06 but 60.5-61.0 GB/s vs incumbent interleaved 67.2-69.3 GB/s (4096x2048 batched) - REJECTED (gather-math latency already hides FMA chain; extra register). Probe comp removed from tree (transform: acc+=ga-term -> acc, acc+=gb-term -> acc1, red=acc+acc1).
 - q5k_logits lo/hi split in-situ TIME_GRAPH: 76.4 vs 77.4 ms/32tok baseline (noise) - REVERTED (byte_at scalar loads dominate; warp-per-row is load-latency bound, not FMA-chain bound). Incumbent restored byte-identical via git checkout.
 - q4k_mv was special: vec4 dot() chain with tiny per-dot math -> latency exposed. Lesson: split-acc only where dot-chain >> surrounding math.
+
+### LEG167 (2026-12-12) - split-accumulator rejected on q6k_mv_pk too
+- Low/hi split probe: parity PASS 1.58e-05, 185.1-186.6 GB/s vs incumbent interleaved 205.6-206.4 GB/s (8192x2048) - REJECTED. 8 independent dot()s per block already saturate ILP; nibble-extraction math feeds the chain. Split-accumulator is q4k_mv-specific (leg165): only there is the dot-chain >> surrounding math.
