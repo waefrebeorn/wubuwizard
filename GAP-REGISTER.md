@@ -4474,3 +4474,9 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - iq2s_mv ga/gb split: parity PASS 9.58e-07, 68.8-69.8 GB/s vs incumbent interleaved 71.0-77.3 - REJECTED.
 - bf16_mv iteration-parity split in-situ TIME_GRAPH: 9.0 vs 9.1 ms/32tok baseline, decode 30.8 vs 31.0 - neutral, REVERTED (ple_test PASS either way, worst 2.95e-06).
 - Split-accumulator program FINAL: 7 kernels probed, 1 kept (q4k_mv leg165). No MV kernel remains unprobed for this lever.
+
+### LEG170 (2026-12-12) - fused gate+up iq2xxs_gu kernel: probe -36%, in-situ +0.6% hybrid / -6% graph REJECTED as default
+- Research: llama PR #33745 fused MoE gate+up+down-sum (+5.6% tg geomean RTX 5090, Qwen NVFP4 +10.1%); Bolz Vulkanised-2026 fusion +3-5% MoE. Our tape already batches subsets (leg87) so GLU-materialization saving does not exist; only dispatch-count + x/table re-reads remain.
+- Kernel iq2xxs_gu.comp: dual-stream clone of iq2xxs_mv (shared grid2/ks staging + xv loads, second reduction for stream 2). Standalone: parity PASS both streams (plain 2.9e-06/2.23e-06; runner-mimic use_idx=1+yoff 3.05e-04/1.86e-04), tape timing 0.041ms vs 2x0.0325 incumbent per GU pair (-36%).
+- Two integration bugs caught+fixed: (1) missing barrier between stream-1 store and red[] reuse (race; standalone passed by luck at 37 rows); (2) n_in/rows_per param swap vs gemv_x convention (NE=2048 is n_in, FF=512 is rows_per) - caught by rows=16384 debug print (expected 4096). Temp Q4GUDBG prints removed.
+- In-situ interleaved: hybrid+packed+fused 32.4/32.4 vs 32.2/32.2 tok/s (+0.6%, real but tiny; in-tape gaps 1.84us already cheap); graph+fused 29.7/29.8 vs graph 31.7/31.4 (-6%: interleaved arena PCIe streams destroy prefetch locality). REJECTED as default; Q4GU_FUSED env-gated kept with kernel+test (iq2xxs_gu_test) in tree.
