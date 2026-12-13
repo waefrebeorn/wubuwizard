@@ -4485,3 +4485,7 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 - Chain per block: hc_norm_gamma -> down GEMV -> hc_silu_split -> up GEMV -> hc_mix_collapse -> hc_combine. TIME_GRAPH (leg161/168): silu_split 2.7ms/2592 disp = 1.04us, mix_collapse 1.6us, combine 2.3us - all at/below the 1.84us in-tape dispatch gap (leg150). Fusing silu_split into a GEMV epilogue saves <=81 dispatches/tok x ~1.6us dead ~= 0.13ms/tok ~= 0.4% wall; all hc fusions < 1% combined.
 - Leg170 already proved standalone tape gains shrink ~50x in-situ (in-tape gaps overlap). Not built; if revisited, fuse silu_split into down-GEMV epilogue (type-specific, 4+ kernels) - poor ROI.
 - Kernel/fusion space is now evidence-complete: every dispatch family in the attribution table has a measured verdict (legs 124-170).
+
+### LEG172 (2026-12-12) - q4k_mv 32-threads/block variant REJECTED (thread-mapping axis closed)
+- Hypothesis: decode shapes (512 rows) launch only 32 WGs on 60 SMs with 16 rows/WG. Variant q4k_mv_t32: 32 threads/block-row (8 elems/thread, k-half split), 8 rows/WG, 32-lane reduction. Parity PASS 1.01e-06 but 102.3-109.6 warm / 94.6-107.8 cold GB/s vs incumbent interleaved-era 157.8/156.0 - REJECTED (MLP starvation + doubled header loads dominate any fill gain; in-situ GEMV shapes are mostly >=2048 rows anyway).
+- Thread-mapping axis closed for q4k_mv: 16thr (keeper), subgroup-shuffle (leg137 -27%), unroll-2 blocks (leg145 flat), 32thr (leg172 -35%). Split-accumulator (leg165) remains the one win.
