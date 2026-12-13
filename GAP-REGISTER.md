@@ -4536,3 +4536,6 @@ Staging pipeline depth probe: pfsets=2 beats 3 under DMA2 (576.6-577.1 vs 557-56
 
 ## LEG187 — cm2_iq2b DN-only grouped IQ2_XS — strata (see git log)
 Type matrix measured: GU16/DN17 x24 (il0-23), GU17/DN22 x8, GU22/DN18 x8 — GU/DN types always differ. DN17 cm2 shipped: sort32 tables (gtab32 uvec4 {eblk,ystart32,xstart16,0}), act_f16t2 on 16-layout pf_egu, cm2_iq2b (spec9 MX=NPpad), pf_gx32 out, osc32 scatter. TG cm2_iq2b 99.5ms/2pass vs iq2xs_gemm 290->116. Wall 576.6->582-584 (x4 correct; first TG run caught intermittent last=489 = pf_gtab32 256*8 alloc vs uvec4 overflow, fixed 256*16). Pack 518 correct, gate exact. Next: GU probes type16 (iq2xxs_gemm 110ms/pass) + DN22/DN18.
+
+## LEG188 — cm2_iq2xxs_b probe + slices32 bound fix — strata (see git log)
+Slices32 max = 256+NP/32 (384), not 256: leg187 grid.y/alloc truncated+overflowed (intermittent last=489 root cause, together with the 8->16B alloc). Fixed. GU16 cm2 (dequantFuncIQ2_XXS verbatim): TG -46ms/2pass, wall wash -> default-off Q4CM2GU_ON. sort32 gtab .z=xstart32/.w=xstart16 + spec10 XSEL (GU in=16-layout, DN in=32-layout when GU on). Pack aperture lesson: eager pf_egu32/euu32+e enlarged incumbents cost pack 518->308; lazy alloc restored. GGUF 581.5, pack 518.6.
