@@ -4464,3 +4464,8 @@ LEG122 REJECTED (reverted): iq2xxs register-prefetch software pipeline (next-chu
 
 ### LEG167 (2026-12-12) - split-accumulator rejected on q6k_mv_pk too
 - Low/hi split probe: parity PASS 1.58e-05, 185.1-186.6 GB/s vs incumbent interleaved 205.6-206.4 GB/s (8192x2048) - REJECTED. 8 independent dot()s per block already saturate ILP; nibble-extraction math feeds the chain. Split-accumulator is q4k_mv-specific (leg165): only there is the dot-chain >> surrounding math.
+
+### LEG168 (2026-12-12) - iq2xs_mv split-acc neutral; kernel space now evidence-complete
+- iq2xs ga/gb split: parity PASS 5.7e-06, 73.9/73.7 GB/s vs incumbent 61.6(clock-ramp)/73.7 - tie, REJECTED (not integrated).
+- Split-accumulator final scoreboard: q4k_mv +14% KEPT (leg165); iq2xxs -12%, q6k_pk -10%, q5k_logits neutral, iq2xs neutral - all rejected. The technique fires only where vec4-dot chain dominates surrounding math.
+- Every MV kernel family has now had its class-limit probe (legs 137/144/145/147/148/151/152/158/159/160/164/165-168). Remaining decode wall = measured class rates + 3.7ms/tok staging bubble (hardware floor, legs153/154) + structure (leg163 graph ties hybrid).
