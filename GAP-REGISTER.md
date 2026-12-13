@@ -4551,3 +4551,6 @@ All 40 layers' experts now cm2 grouped (GU16/17/22 + DN17/22/18): GGUF pfbench2 
 
 ## LEG192 — grouped cm2 TK256 — strata (see git log)
 In-situ tile sweep: TK256 beats TK64 +2.3% interleaved (640.7/642.0 vs 625.8/627.4); TN64 confirmed. GGUF 641.3. Note cst TK was 64 since leg187 (probe used 256 — in-situ optimum same after all, at full slice counts).
+
+## LEG193 — gdn exp-hoist kept; C32/threaded-memcpy/sets3 rejected — strata (see git log)
+GGUF ~640. Next candidates: scaled-Q8 cm2 (q8_gemm 59ms TG), WY-chunked GDN port (ggml PR#30207), act_f16t2 volume.
