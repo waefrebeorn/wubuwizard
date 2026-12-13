@@ -4564,3 +4564,6 @@ Next: resident-experts arena (Strata architecture), staged behind env.
 
 ## LEG199 — resident experts shipped — strata (see git log)
 Arena 2.64GB (RES4: 25% experts pinned + compact stage sets), lazy pool + pf-set skip made it fit heap0. GGUF ~652 interleaved, pack 528.9, gates exact. Remaining exposed staging ~80 tok/s (358MB/layer still staged); RES2 needs +1.3GB heap (blocker: driver heap budget on shared laptop).
+
+## LEG200 — GDN cm2 shipped — strata (see git log)
+ggml PR#30207 gated_delta_net_cm2 ported (BF16 hi/lo). GGUF 679 tok/s. PF_TG unknown yet; next TG leaders: expert cm2 GU16/q4k/iq2b. Bar 775/104.7: pf 679 (gap 96), decode ~29 (gap 76).
