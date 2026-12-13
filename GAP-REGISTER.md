@@ -4533,3 +4533,6 @@ PF_PHASE measurement: host staging memcpy = 0.62s of 0.64s wall (layers 0-30 pas
 
 ## LEG186 — pfsets default 2 — strata (see git log)
 Staging pipeline depth probe: pfsets=2 beats 3 under DMA2 (576.6-577.1 vs 557-561, x3 correct), pack neutral (514.6-516.0), GGUF-memcpy mildly worse (522 vs 528, non-default path). SETS=4 SEGFAULT (pf_expg/u/d fixed [3] arrays overflowed) -> Q4PFSETS clamped [2,3]; SETS=1 wrong (last=0, leg155 waits assume >=2). Default now 2, Q4PF2SETS retired.
+
+## LEG187 — cm2_iq2b DN-only grouped IQ2_XS — strata (see git log)
+Type matrix measured: GU16/DN17 x24 (il0-23), GU17/DN22 x8, GU22/DN18 x8 — GU/DN types always differ. DN17 cm2 shipped: sort32 tables (gtab32 uvec4 {eblk,ystart32,xstart16,0}), act_f16t2 on 16-layout pf_egu, cm2_iq2b (spec9 MX=NPpad), pf_gx32 out, osc32 scatter. TG cm2_iq2b 99.5ms/2pass vs iq2xs_gemm 290->116. Wall 576.6->582-584 (x4 correct; first TG run caught intermittent last=489 = pf_gtab32 256*8 alloc vs uvec4 overflow, fixed 256*16). Pack 518 correct, gate exact. Next: GU probes type16 (iq2xxs_gemm 110ms/pass) + DN22/DN18.
