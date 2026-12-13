@@ -4545,3 +4545,6 @@ IQ2_S grouped cm2 shipped for DN22 (il24-31): GGUF 581.5->588.6, pack 522.0, gat
 
 ## LEG190 — GU cm2 default-on — strata (see git log)
 GU16+GU17 cm2 shipped default-on: GGUF 588.6->607.2 interleaved-verified, pack 523.4. Remaining: GU22+DN18 (il32-39) need IQ3_XXS cm2 probe (prize iq2s_gemm GU22 125.7ms + iq3xxs_gemm DN18 46.3ms TG/2pass).
+
+## LEG191 — cm2_iq3xxs_b DN18 + GU22: expert matrix complete — strata (see git log)
+All 40 layers' experts now cm2 grouped (GU16/17/22 + DN17/22/18): GGUF pfbench2 626.9 (from 573.7 pre-cm2iq, 528 pre-DMA2). Pack 523.4. Lesson: block structs must be packed-exact (uint32 member pads SSBO stride 98->100 silently). Remaining TG consumers: gdn_step, qsa_attn, dense cm2_q4k/q6k/q5k, q8_gemm scaled shapes.
