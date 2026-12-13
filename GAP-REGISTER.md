@@ -4554,3 +4554,6 @@ In-situ tile sweep: TK256 beats TK64 +2.3% interleaved (640.7/642.0 vs 625.8/627
 
 ## LEG193 — gdn exp-hoist kept; C32/threaded-memcpy/sets3 rejected — strata (see git log)
 GGUF ~640. Next candidates: scaled-Q8 cm2 (q8_gemm 59ms TG), WY-chunked GDN port (ggml PR#30207), act_f16t2 volume.
+
+## LEG194 — silu_tpose probe PASS, in-situ rejected-default — strata (see git log)
+Fused silu+transpose bit-exact & 1.22x standalone; default-off in runner (Q4SILU_TPOSE opt-in).
