@@ -305,3 +305,10 @@ gemm_i8_test
 # MATH/external/openai-math was a gitlink with no .gitmodules entry, so
 # 'git submodule update --init --recursive' aborted for every clone.
 /MATH/external/openai-math
+
+# Tool-managed caches and manual shallow clones that must not be gitlinks:
+# an undeclared gitlink makes "git submodule update --init --recursive" abort for
+# every clone (fatal: No url found for submodule path ...).
+/MATH/lean/.lake/
+/llama/rotorquant/
+/llama/turboquant_plus/
