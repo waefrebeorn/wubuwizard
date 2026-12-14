@@ -301,3 +301,7 @@ gemm_i8_test
 /tools/tok
 /tools/top5
 /tools/vmpeak
+
+# MATH/external/openai-math was a gitlink with no .gitmodules entry, so
+# 'git submodule update --init --recursive' aborted for every clone.
+/MATH/external/openai-math
