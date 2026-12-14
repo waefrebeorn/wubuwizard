@@ -2,3 +2,8 @@
 	path = strata-vk
 	url = https://github.com/joshuaswarren/Strata
 	branch = w9d-vulkan-scaffold
+
+[submodule "MATH/external/openai-math"]
+	path = MATH/external/openai-math
+	url = https://github.com/openai/math
+	update = none
