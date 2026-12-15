@@ -80,7 +80,7 @@
 
 - `make test_all` — the full gate (299 test targets; subset gates exist).
 - The colony gates: `make test_diagnosis test_orch test_pref test_colonel test_selfimprove test_lineage test_trajcell test_metadiag test_capgate test_contracts` — ALL PASS (2026-08-09).
-- Engine gates: `make test_optim test_fold_sincos8 test_runtime_dims` — ALL PASS (2026-08-09).
+- Engine gates: those names are stale in this Makefile; the text harness is `bash tests/run.sh [--quick|--full|--moe|--golden]` (2026-12-14).
 - `make all` = 0 errors (2026-08-09).
 - Regenerate module tables: `python3 tools/repodoc/repodoc.py . --readme --modules`.
 
