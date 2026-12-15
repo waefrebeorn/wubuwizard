@@ -83,3 +83,13 @@
 - Engine gates: `make test_optim test_fold_sincos8 test_runtime_dims` — ALL PASS (2026-08-09).
 - `make all` = 0 errors (2026-08-09).
 - Regenerate module tables: `python3 tools/repodoc/repodoc.py . --readme --modules`.
+
+## strata-vk decode engine - usable point (2026-12-14, fork wubu-vk 36d89e7aa)
+
+- Decode: 34-36.5 tok/s on Qwen4-35B-A3B UD-IQ2_XXS (RTX 5050 Vulkan); golden `seq` exact; `full40 -> 279`; 0 zombies.
+- Landed: `q8_0_mv_w2` (64-thread WG, 2 rows/WG for type-8 GEMVs, rows<=128) ~+3% decode;
+  `src/cpu_q4k.{h,c}` host Q4_K matvec (53 GB/s, parity 1.2e-5); `src/cpu_iq2.{h,c}` host IQ2_XXS
+  (24.5 GB/s exact / 34.4 GB/s int8, parity 2.7e-6); `src/env_flags.h` + `src/runner_config.h`
+  (all 76 behavioural flags, zero getenv in q4_runner.cpp); `tools/audit_shaders.py` (99 shaders, 0 dead).
+- Ledger + next steps: `wubuos/docs/research/MULTIROW-VERIFY-DESIGN.md` (CURRENT TRUTH + WRAP-UP) and
+  `wubuos/docs/research/DEFERRED-BARRIERS.md` (dispatch fusion census). CPU expert-share hook points: leg282.
