@@ -668,13 +668,20 @@ int main(int argc, char **argv)
          * without one the whole prefix is recomputed, which is the O(n^2) behaviour this is meant to replace.
          * Cache on by default now: the full-recompute path was the safe default while the cache could hide a bug, but
          * 34/34 oracle tokens match with it enabled, and the two paths produce bit-identical hidden states. IN2_NO_KV
-         * forces the full recompute for debugging. */
+         * forces the full recompute for debugging -- and must also own step 0: the sequential prefill below feeds one
+         * token per call with the KV disabled, and a forward that cannot see the prefix cannot reproduce the cached
+         * position. Measured on the lane's tiny model: that branch printed gen0 id=201 logit=0.3981 where the cached
+         * path printed 184/0.7397 (max|dlogit| 0.3416), while the batched recompute at the same prompt printed
+         * 184/0.7397 and then matched all four steps bit-for-bit. */
         const int incremental = getenv("IN2_NO_KV") == NULL && step > 0;
         unsigned long long f0, r0, o0, f1, r1, o1;
         fault_now(&f0, &r0, &o0);   /* before the timer, so the delta covers the forward exactly */
         const double t_f0 = wall_now();
         int rc = WUBU_INKLING2_OK;
-        if (!incremental && step == 0 && !getenv("IN2_NO_PREFILL_SEQ")) {
+        /* IN2_NO_KV is excluded on purpose: with the KV disabled the sequential prefill is not a recompute of the
+         * prefix, it is a chain of single-token forwards that never see the earlier tokens. Step 0 must be the one
+         * batched full recompute, which is what the else branch below does. */
+        if (!incremental && step == 0 && !getenv("IN2_NO_PREFILL_SEQ") && !getenv("IN2_NO_KV")) {
             /* Token-by-token prefill through the decode path (default on, 2026-12-09: measured
              * faster than batched at 90 words -- 33.9s vs 38.8s -- GPU-pure with ZERO cpu_rows,
              * where batched nt>1 lanes fall to CPU-dot exemptions ty12/14/16/18/19. Short-prompt
