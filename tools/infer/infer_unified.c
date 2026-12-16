@@ -162,7 +162,6 @@ int main(int argc, char **argv) {
 
         // MoE forward (full dequant per layer)
         double t_moe = now_sec();
-        int n_unique = 0;
 
         if (moe_q[l].has_moe) {
             if (wubu_moe_load_layer(ctx, l, &layer->moe, D_MODEL, D_FF, N_EXPERTS)) {

@@ -60,7 +60,9 @@ typedef struct wubu_layer_t {
 
 // Complete model
 #define GQA_MAX_CTX 524288  // max cached positions for KV cache (512k context)
+#ifndef GQA_KV_DIM
 #define GQA_KV_DIM (GQA_KV_HEADS * GQA_HEAD_DIM)  // 512 (wubu_dims.h owns the runtime alias)
+#endif
 
 // KV cache format: 0=F32, 1=F16 (halves memory at cost of conversion)
 #ifndef KV_CACHE_F16
