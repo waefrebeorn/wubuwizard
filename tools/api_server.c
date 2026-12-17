@@ -121,6 +121,7 @@ static char    g_tls_cert[1024] = "";
 static char    g_tls_key[1024] = "";
 static char    g_infer_bin[1024] = "./infer_text_gpu";
 static char    g_model_path[1024] = "/home/wubu/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf";
+static char    g_upstream[2048] = "";   /* optional: proxy to an OpenAI-compatible upstream (e.g. basalt) instead of the local infer binary */
 static volatile int g_running = 1;
 
 /* Rate limiter state */
@@ -777,8 +778,39 @@ static const char *get_header(http_request_t *req, const char *name) {
 }
 
 /* ================================================================
- *  Router
+ * Router
  * ================================================================ */
+
+/* Minimal HTTP client to a configurable upstream (plain HTTP). Returns the
+ * body (headers stripped) in *out, or -1 on failure. No hardcoded host/port. */
+static int proxy_http(const char *method, const char *path, const char *body, char **out)
+{
+    if (!g_upstream[0]) return -1;
+    char hp[1024]; snprintf(hp, sizeof(hp), "%s", g_upstream);
+    char *scheme = strstr(hp, "://"); if (scheme) memmove(hp, scheme+3, strlen(scheme+3)+1);
+    char host[512] = ""; int port = 80;
+    char *colon = strchr(hp, ':');
+    if (colon) { *colon = 0; port = atoi(colon+1); }
+    snprintf(host, sizeof(host), "%s", hp);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET; sa.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) { struct hostent *he = gethostbyname(host); if (!he) { close(fd); return -1; } memcpy(&sa.sin_addr, he->h_addr, sizeof(sa.sin_addr)); }
+    if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
+    char req[16384];
+    int rl = snprintf(req, sizeof(req),
+        "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+        method, path, host, body?strlen(body):0, body?body:"");
+    if (send(fd, req, rl, 0) < 0) { close(fd); return -1; }
+    int cap = 65536, len = 0; char *buf = malloc(cap); if (!buf) { close(fd); return -1; } buf[0] = 0;
+    char tmp[4096]; ssize_t r;
+    while ((r = read(fd, tmp, sizeof(tmp))) > 0) { if (len + r + 1 > cap) { cap *= 2; char *nb = realloc(buf, cap); if (!nb) { free(buf); close(fd); return -1; } buf = nb; } memcpy(buf+len, tmp, r); len += r; buf[len] = 0; }
+    close(fd);
+    char *hend = strstr(buf, "\r\n\r\n");
+    if (hend) memmove(buf, hend+4, strlen(hend+4)+1);
+    *out = buf; return 0;
+}
 
 static void handle_request(int fd, http_request_t *req, SSL *ssl) {
     /* Health check */
@@ -789,11 +821,13 @@ static void handle_request(int fd, http_request_t *req, SSL *ssl) {
 
     /* List models */
     if (strcmp(req->path, "/v1/models") == 0 && strcmp(req->method, "GET") == 0) {
-        char models[4096];
-        char *name = json_escape("wubuwizard-qwen3.6");
+        if (g_upstream[0]) { char *up = NULL; if (proxy_http("GET", "/v1/models", NULL, &up) == 0) { send_json(fd, 200, up, ssl); free(up); return; } }
+        char models[4096], base[512];
+        snprintf(base, sizeof(base), "%s", g_model_path);
+        char *slash = strrchr(base, '/'); if (slash) snprintf(base, sizeof(base), "%s", slash + 1);
+        char *name = json_escape(base);
         snprintf(models, sizeof(models),
-            "{\"object\":\"list\",\"data\":[{\"id\":%s,\"object\":\"model\",\"created\":1715097600,\"owned_by\":\"wubuwizard\"}]}",
-            name);
+            "{\"object\":\"list\",\"data\":[{\"id\":%s,\"object\":\"model\",\"created\":1715097600,\"owned_by\":\"wubuwizard\"}]}", name);
         free(name);
         send_json(fd, 200, models, ssl);
         return;
@@ -825,6 +859,15 @@ static void handle_request(int fd, http_request_t *req, SSL *ssl) {
     {
         if (req->body_len == 0) {
             send_error(fd, 400, "Empty request body", ssl);
+            return;
+        }
+
+        /* Upstream proxy: forward the request verbatim to the configured
+         * OpenAI-compatible upstream (e.g. basalt). No parsing, no hardcoded model/binary. */
+        if (g_upstream[0]) {
+            char *up = NULL;
+            if (proxy_http("POST", req->path, req->body, &up) == 0) { send_json(fd, 200, up, ssl); free(up); return; }
+            send_error(fd, 502, "Upstream proxy failed", ssl);
             return;
         }
 
@@ -958,6 +1001,7 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    { const char *up = getenv("WUBU_UPSTREAM"); if (up && up[0]) snprintf(g_upstream, sizeof(g_upstream), "%s", up); }
     if (argc > 1 && strcmp(argv[1], "--sse-selftest") == 0)
         return sse_selftest();
 #ifdef _WIN32
@@ -984,6 +1028,8 @@ int main(int argc, char **argv) {
             snprintf(g_model_path, sizeof(g_model_path), "%s", argv[++i]);
         else if (strcmp(argv[i], "--bin") == 0 && i + 1 < argc)
             snprintf(g_infer_bin, sizeof(g_infer_bin), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--upstream") == 0 && i + 1 < argc)
+            snprintf(g_upstream, sizeof(g_upstream), "%s", argv[++i]);
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             usage(argv[0]);
             return 0;
