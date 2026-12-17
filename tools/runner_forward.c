@@ -207,6 +207,55 @@ static int load_qkv_split(const char *qname, const char *kn, const char *vn,
     return 1;
 }
 
+/* Expert blob (experts section, section-relative): [gate NVFP4 512x2048][up 512x2048]
+ * [down 2048x512][fp32 scales s_gate,s_up,s_down,0].  Block-64 NVFP4 (36 B/block,
+ * 1152 B/row for 2048 elems; 288 B/row for 512).  Dequantise per row. */
+static int load_expert_f32(int layer, int expert,
+                           float **gate, float **up, float **down,
+                           float *sg, float *su, float *sd) {
+    basalt_file *f = basalt_open("/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt");
+    if (!f) return 0;
+    int li = basalt_find_section(f, "experts.layout");
+    if (li < 0) { basalt_close(f); return 0; }
+    const uint8_t *l = basalt_section_data(f, li);
+    uint64_t ln = basalt_section_bytes(f, li);
+    char *idx = malloc(ln + 1); memcpy(idx, l, ln); idx[ln] = 0;
+    uint64_t off = 0, blob = 0; int found = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(idx, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (line[0] == '#') continue;
+        char *tok[8]; int nt = 0; char *s = line;
+        while (nt < 8 && (tok[nt] = strtok(s, " \t"))) { s = NULL; nt++; }
+        if (nt < 5) continue;
+        if (atoi(tok[0]) == layer) { off = strtoull(tok[3], NULL, 10); blob = strtoull(tok[4], NULL, 10); found = 1; break; }
+    }
+    free(idx);
+    if (!found) { basalt_close(f); return 0; }
+    int ei = basalt_find_section(f, "experts");
+    if (ei < 0) { basalt_close(f); return 0; }
+    const uint8_t *base = basalt_section_data(f, ei);
+    uint64_t eoff = off + (uint64_t)expert * blob;
+    if (eoff + blob > basalt_section_bytes(f, ei)) { basalt_close(f); return 0; }
+    const uint8_t *buf = base + eoff;
+    /* block-64 NVFP4: gate/up 512x2048 (1152 B/row), down 2048x512 (288 B/row) */
+    const int ROWB_GATE = (2048 / 64) * 36;   /* 1152 */
+    const int ROWB_DOWN = (512 / 64) * 36;    /* 288 */
+    *gate = malloc((size_t)512 * 2048 * sizeof(float));
+    *up   = malloc((size_t)512 * 2048 * sizeof(float));
+    *down = malloc((size_t)2048 * 512 * sizeof(float));
+    if (!*gate || !*up || !*down) { free(*gate); free(*up); free(*down); basalt_close(f); return 0; }
+    for (int r = 0; r < 512; r++) {
+        dequantize_row_nvfp4(buf + (size_t)r * ROWB_GATE,           (*gate) + (size_t)r * 2048, 2048);
+        dequantize_row_nvfp4(buf + 589824 + (size_t)r * ROWB_GATE,  (*up)   + (size_t)r * 2048, 2048);
+    }
+    for (int r = 0; r < 2048; r++)
+        dequantize_row_nvfp4(buf + 1179648 + (size_t)r * ROWB_DOWN, (*down) + (size_t)r * 512, 512);
+    memcpy(sg, buf + blob - 16, 4); memcpy(su, buf + blob - 12, 4);
+    memcpy(sd, buf + blob - 8, 4);
+    basalt_close(f);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1]
         : "/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt";
@@ -258,6 +307,20 @@ int main(int argc, char **argv) {
     if (V) { int nf = 0; for (int i = 0; i < kv_rows * n_embd; i++) if (!isfinite(V[i])) nf++;
         printf("  v %dx%d nonfin=%d\n", kv_rows, n_embd, nf); free(V); }
     printf("LOADED %d/%zu blk.3 tensors (QKV split + dense, per-tensor dtype)\n", ok, sizeof need / sizeof need[0] + 1);
+    /* Load blk.3 expert 0 and verify the expert blob path (block-64 NVFP4). */
+    {
+        float *eg = NULL, *eu = NULL, *ed = NULL;
+        float sg = 0, su = 0, sd = 0;
+        if (load_expert_f32(3, 0, &eg, &eu, &ed, &sg, &su, &sd)) {
+            int ng = 0, nu = 0, nd = 0;
+            for (int i = 0; i < 512 * 2048; i++) { if (!isfinite(eg[i])) ng++; else { float a = fabsf(eg[i]); if (a > 0) {} } }
+            for (int i = 0; i < 512 * 2048; i++) if (!isfinite(eu[i])) nu++;
+            for (int i = 0; i < 2048 * 512; i++) if (!isfinite(ed[i])) nd++;
+            printf("  L3E0 expert: gate/up/down nonfin=%d/%d/%d  scales gate=%g up=%g down=%g\n",
+                   ng, nu, nd, (double)sg, (double)su, (double)sd);
+            free(eg); free(eu); free(ed);
+        } else printf("  L3E0 expert: LOAD FAIL\n");
+    }
     printf("RUNNER FORWARD CORE OK (packed attention + dense weights loadable)\n");
     fclose(g_f);
     return ok == (int)(sizeof need / sizeof need[0] + 1) ? 0 : 1;
