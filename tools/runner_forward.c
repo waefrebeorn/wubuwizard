@@ -391,8 +391,14 @@ static int run_full_layer(void) {
     int n = 0;
     L.attn_q = Q; L.attn_k = K; L.attn_v = V;
     L.attn_o = load_f16_mat("/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt", 122424448ULL, 4096, NEMBD);
-    L.attn_q_norm = load_f16_at("/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt", 122424448ULL, 256);
-    L.attn_k_norm = load_f16_at("/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt", 122423424ULL, 256);
+    {   gguf_ctx *gn = gguf_open("/home/wubu/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf");
+    if (gn) { int64_t nn=0;
+        L.attn_q_norm = load_gguf_f32(gn, "blk.3.attn_q_norm.weight", &nn);
+        L.attn_k_norm = load_gguf_f32(gn, "blk.3.attn_k_norm.weight", &nn);
+        gguf_close(gn);
+        printf("  FULL: norms from GGUF (q n=%lld k n=%lld, all-positive check below)\n",(long long)(L.attn_q_norm?256:0),(long long)(L.attn_k_norm?256:0));
+    } }
+    if (!L.attn_q_norm || !L.attn_k_norm) { printf("  FULL: GGUF norm load fail\n"); return 0; }
     if (!L.attn_o || !L.attn_q_norm || !L.attn_k_norm) { printf("  FULL: attn o/norm load fail\n"); return 0; }
 
     /* --- FFN dense: router + shared expert --- */
@@ -448,6 +454,15 @@ static int run_full_layer(void) {
             t=load_gguf_f32(g,"blk.3.attn_output.weight",&nn); printf("  SHAPES gguf attn_output n=%lld\n",(long long)nn); free(t);
             gguf_close(g); }
         printf("  SHAPES basalt attn_q_norm n=%d  hc_attn_inject n=%d\n", (int)(L.attn_q_norm?0:0), 0); }
+    /* GGUF (source of truth) blk.3 norm/hc_up precision check */
+    {   gguf_ctx *g2 = gguf_open("/home/wubu/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf");
+        if (g2) { int64_t nn=0; float*t;
+            const char*gn[]={"blk.3.attn_q_norm.weight","blk.3.attn_k_norm.weight","blk.3.hc_attn_up.weight","blk.3.hc_ffn_up.weight"};
+            for(int q=0;q<4;q++){ t=load_gguf_f32(g2,gn[q],&nn);
+                if(t){ double mx=0; long pos=0; for(int64_t j=0;j<nn;j++){ if(isfinite(t[j])){ if(fabs(t[j])>mx)mx=fabs(t[j]); if(t[j]>0)pos++; } }
+                    printf("  GGUF %-34s n=%6lld maxabs=%8.4g allpos=%ld/%lld\n", gn[q],(long long)nn,mx,pos,(long long)nn); free(t); }
+                else printf("  GGUF %-34s NOT LOADABLE\n", gn[q]); }
+            gguf_close(g2); } }
     /* print actual basalt norm/inject sizes via reload */
     { int nn=0; float*a=load_dense_f32("blk.3.attn_q_norm.weight",&nn); printf("  SHAPES basalt attn_q_norm n=%d\n", nn); free(a);
       a=load_dense_any("blk.3.hc_attn_inject.weight",8192,4,&nn); printf("  SHAPES basalt hc_attn_inject n=%d (expect 32768)\n", nn); free(a); }
