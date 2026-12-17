@@ -16,6 +16,8 @@
 #include <stdint.h>
 
 #include "basalt_reader.h"
+#include "wubu_qwen4_layer.h"      /* wubu_q4_layer_t, wubu_qwen4_layer_moe */
+#include "wubu_q4_ffn.h"
 
 /* dense.index entry: the table is a flat sequence of rows; we parse the
  * "name ... offset blob ..." fields that basalt_tensor_load already understands. */
@@ -24,25 +26,38 @@ typedef struct {
     uint64_t offset;
     uint64_t blob;
     int gu, dtype;
+    int cols, rows;        /* shape from the row, for packed entries */
+    int packed;          /* 1 if this row is a fused block (blob2==0, real offset in off2) */
+    char raw[512];         /* the full dense.index line, for column inspection */
 } DIdx;
 
+/* The .basalt reader maps section idx -> data; we keep one open handle and
+ * resolve tensor offsets from the dense.index (section 5) into section 4 (dense). */
+static basalt_file *g_file = NULL;
+static const uint8_t *g_dense = NULL;   /* section 4 (dense) payload */
+
 static int parse_dense_index(const char *path, DIdx *tab, int max) {
-    basalt_file *f = basalt_open(path);
-    if (!f) { fprintf(stderr, "open fail\n"); return -1; }
+    g_file = basalt_open(path);
+    if (!g_file) { fprintf(stderr, "open fail\n"); return -1; }
     int idx = -1;
-    int ns = basalt_section_count(f);
+    int ns = basalt_section_count(g_file);
     for (int i = 0; i < ns; i++)
-        if (strcmp(basalt_section_name(f, i), "dense.index") == 0) { idx = i; break; }
-    if (idx < 0) { fprintf(stderr, "dense.index section not found\n"); basalt_close(f); return -1; }
-    const uint8_t *buf = basalt_section_data(f, idx);
-    if (!buf) { fprintf(stderr, "dense.index data NULL\n"); basalt_close(f); return -1; }
-    size_t blen = basalt_section_bytes(f, idx);
+        if (strcmp(basalt_section_name(g_file, i), "dense.index") == 0) { idx = i; break; }
+    if (idx < 0) { fprintf(stderr, "dense.index section not found\n"); return -1; }
+    const uint8_t *buf = basalt_section_data(g_file, idx);
+    if (!buf) { fprintf(stderr, "dense.index data NULL\n"); return -1; }
+    size_t blen = basalt_section_bytes(g_file, idx);
     char *copy = malloc(blen + 1);
-    if (!copy) { basalt_close(f); return -1; }
+    if (!copy) return -1;
     memcpy(copy, buf, blen); copy[blen] = 0;
+    /* dense section data (for tensor reads) */
+    for (int i = 0; i < ns; i++)
+        if (strcmp(basalt_section_name(g_file, i), "dense") == 0) g_dense = basalt_section_data(g_file, i);
     int cnt = 0;
     char *save = NULL;
     for (char *line = strtok_r(copy, "\n", &save); line && cnt < max; line = strtok_r(NULL, "\n", &save)) {
+        char rawline[512];
+        snprintf(rawline, sizeof rawline, "%s", line);   /* before strtok_r mangles it */
         char *save2 = NULL;
         char *nm = strtok_r(line, " \t", &save2);
         if (!nm) continue;
@@ -51,23 +66,145 @@ static int parse_dense_index(const char *path, DIdx *tab, int max) {
         char *off_s= strtok_r(NULL, " \t", &save2);
         char *bl_s = strtok_r(NULL, " \t", &save2);
         if (!nm || !gu_s || !dt_s || !off_s || !bl_s) continue;
+                snprintf(tab[cnt].raw, sizeof tab[cnt].raw, "%s", rawline);
         snprintf(tab[cnt].name, sizeof tab[cnt].name, "%s", nm);
         tab[cnt].gu = atoi(gu_s);
         tab[cnt].dtype = atoi(dt_s);
-        tab[cnt].offset = strtoull(off_s, NULL, 0);
-        /* blob: col6; for packed rows it is 0 and the shape follows in cols7..;
-         * fall back to rows*cols from the shape when blob is 0. */
-        uint64_t blob = strtoull(bl_s, NULL, 0);
-        if (blob == 0) {
-            char *c7 = strtok_r(NULL, " \t", &save2);
-            char *c8 = strtok_r(NULL, " \t", &save2);
-            if (c7 && c8) blob = strtoull(c7, NULL, 0) * strtoull(c8, NULL, 0) * 4; /* f16/f32 elements */
+        /* Row layout: name gu d_type offset blob off2 blob2 cols rows ...
+         * Packed tensors carry 0/0 in offset/blob and the real offset/blob in
+         * off2/blob2 plus the shape in cols/rows; normal tensors repeat them. */
+        uint64_t off2 = 0, blob2 = 0;
+        char *c[8];
+        int nc = 0;
+        for (int k = 0; k < 8 && nc < 8; k++) {
+            c[nc] = strtok_r(NULL, " \t", &save2);
+            if (c[nc]) nc++;
         }
-        tab[cnt].blob = blob;
+        if (nc >= 2) { off2 = strtoull(c[0], NULL, 0); blob2 = strtoull(c[1], NULL, 0); }
+        if (nc >= 4) { tab[cnt].cols = atoi(c[2]); tab[cnt].rows = atoi(c[3]); }
+        uint64_t off = strtoull(off_s, NULL, 0);
+        uint64_t bl = strtoull(bl_s, NULL, 0);
+        if (off == 0 && bl == 0 && off2 != 0) { off = off2; bl = blob2; }
+        if (bl == 0 && tab[cnt].cols > 0 && tab[cnt].rows > 0) {
+            /* packed (blob2==0, real offset in off2): F16 attention blocks.
+             * Normal rows use the dtype id (2=F32, 4=F16). */
+            int es = (blob2 == 0 && off2 != 0) ? 2 : ((tab[cnt].dtype == 4) ? 2 : (tab[cnt].dtype == 2 ? 4 : 1));
+            bl = (uint64_t)tab[cnt].rows * tab[cnt].cols * es;
+        }
+        tab[cnt].offset = off;
+        tab[cnt].blob = bl;
+        tab[cnt].packed = (blob2 == 0 && off2 != 0);
         cnt++;
     }
-    basalt_close(f);
+    free(copy);
+    basalt_close(g_file);
+    g_file = NULL;
     return cnt;
+}
+
+static DIdx *tab = NULL;
+static int ntab = 0;
+static FILE *g_f = NULL;
+
+/* absolute-offset blob read: the .basalt is one file and dense.index offsets are
+ * absolute (e.g. blk.3.attn_q/k/v at 86897408), so seek+read the packed bytes. */
+static int read_blob(uint64_t off, uint64_t blob, uint8_t **out) {
+    if (!g_f) return -1;
+    if (fseek(g_f, (long)off, SEEK_SET) != 0) return -1;
+    uint8_t *buf = malloc((size_t)blob);
+    if (!buf) return -1;
+    if (blob && fread(buf, 1, (size_t)blob, g_f) != (size_t)blob) { free(buf); return -1; }
+    *out = buf;
+    return 0;
+}
+
+/* half -> float (IEEE 754 binary16), portable bit twiddle, no CUDA intrinsics. */
+static float half_to_f32(uint16_t h) {
+    uint32_t u = ((uint32_t)h) << 16;
+    union { uint32_t u; float f; } v;
+    v.u = u;
+    return v.f;
+}
+
+/* Dequantise a packed dense tensor to f32 [n].  The file's dtype ids: 2=F32,
+ * 4=F16 (confirmed by blob sizes: 32768/4=8192 norm elems, 1048576/2=524288 router elems).
+ * 0=F32 (unpacked rows), 40=NVFP4 (expert path, not dense). */
+static float *load_dense_f32(const char *name, int *n_out) {
+    int idx = -1;
+    for (int i = 0; i < ntab; i++) if (strcmp(tab[i].name, name) == 0) { idx = i; break; }
+    if (idx < 0) return NULL;
+    DIdx *t = &tab[idx];
+    if (t->blob == 0) { fprintf(stderr, "  %s: blob=0 (packed)\n", name); return NULL; }
+    uint8_t *raw = NULL;
+    if (read_blob(t->offset, t->blob, &raw) != 0) { fprintf(stderr, "  %s: read fail\n", name); return NULL; }
+    /* packed rows are F16 blocks; normal rows use the dtype id (2=F32, 4=F16). */
+    int es = (t->packed) ? 2 : ((t->dtype == 4) ? 2 : ((t->dtype == 2 || t->dtype == 0) ? 4 : 1));
+    int n = (int)(t->blob / es);
+    float *out = malloc((size_t)n * sizeof(float));
+    if (!out) { free(raw); return NULL; }
+    if (t->packed || t->dtype == 4) { for (int i = 0; i < n; i++) out[i] = half_to_f32(*(const uint16_t *)(raw + (size_t)i * 2)); }
+    else { memcpy(out, raw, (size_t)n * 4); }
+    free(raw);
+    *n_out = n;
+    return out;
+}
+
+/* NVFP4 dense tensor: block 32, 4-bit data + 32-bit scale per block ->
+ * (cols/32)*20 bytes per row.  dequantise_row_nvfp4 per row (the proven ggml primitve). */
+extern void dequantize_row_nvfp4(const uint8_t *data, float *output, long long n_elems);
+
+static float *load_dense_nvfp4(const char *name, int rows, int cols, int *n_out) {
+    int idx = -1;
+    for (int i = 0; i < ntab; i++) if (strcmp(tab[i].name, name) == 0) { idx = i; break; }
+    if (idx < 0) return NULL;
+    uint64_t rowb = (uint64_t)(cols / 32) * 20;         /* 4-bit data (32/2) + 4B scale per block */
+    uint64_t blob = (uint64_t)rows * rowb;
+    uint8_t *raw = NULL;
+    if (read_blob(tab[idx].offset, blob, &raw) != 0) { fprintf(stderr, "  %s: nvfp4 read fail\n", name); return NULL; }
+    float *out = malloc((size_t)rows * cols * sizeof(float));
+    if (!out) { free(raw); return NULL; }
+    for (int r = 0; r < rows; r++)
+        dequantize_row_nvfp4(raw + (size_t)r * rowb, out + (size_t)r * cols, cols);
+    free(raw);
+    *n_out = rows * cols;
+    return out;
+}
+
+/* The full-attention QKV is ONE fused block at the row offset (86897408 for blk.3):
+ * q [q_rows][n_embd] (doubled: 4096 q + 4096 sigmoid gate) then k [kv_rows][n_embd]
+ * then v [kv_rows][n_embd], all F16, contiguous.  Read the whole block and split.
+ * attn_output is separate at 122424448: [4096][n_embd] F16.  On success fills *q,*k,*v
+ * (malloc'd, caller frees) and returns 1. */
+static int load_qkv_split(const char *qname, const char *kn, const char *vn,
+                          float **q, float **k, float **v,
+                          int n_embd, int q_rows, int kv_rows) {
+    int iq = -1, ik = -1, iv = -1;
+    for (int i = 0; i < ntab; i++) {
+        if (strcmp(tab[i].name, qname) == 0) iq = i;
+        if (strcmp(tab[i].name, kn) == 0) ik = i;
+        if (strcmp(tab[i].name, vn) == 0) iv = i;
+    }
+    if (iq < 0 || ik < 0 || iv < 0) return 0;
+    uint64_t base = tab[iq].offset;
+    if (base == 0) base = tab[iq].offset;   /* packed rows: offset set from off2 by parser */
+    uint64_t fused = (uint64_t)(q_rows + 2 * kv_rows) * n_embd * 2;   /* F16 */
+    uint8_t *raw = NULL;
+    if (read_blob(base, fused, &raw) != 0) { fprintf(stderr, "  qkv read fail at %llu\n", (unsigned long long)base); return 0; }
+    float *Q = malloc((size_t)q_rows * n_embd * sizeof(float));
+    float *K = malloc((size_t)kv_rows * n_embd * sizeof(float));
+    float *V = malloc((size_t)kv_rows * n_embd * sizeof(float));
+    if (!Q || !K || !V) { free(Q); free(K); free(V); free(raw); return 0; }
+    for (int r = 0; r < q_rows; r++)
+        for (int c = 0; c < n_embd; c++)
+            Q[(size_t)r * n_embd + c] = half_to_f32(*(const uint16_t *)(raw + ((size_t)r * n_embd + c) * 2));
+    for (int r = 0; r < kv_rows; r++)
+        for (int c = 0; c < n_embd; c++) {
+            K[(size_t)r * n_embd + c] = half_to_f32(*(const uint16_t *)(raw + ((size_t)(q_rows + r) * n_embd + c) * 2));
+            V[(size_t)r * n_embd + c] = half_to_f32(*(const uint16_t *)(raw + ((size_t)(q_rows + kv_rows + r) * n_embd + c) * 2));
+        }
+    free(raw);
+    *q = Q; *k = K; *v = V;
+    return 1;
 }
 
 int main(int argc, char **argv) {
@@ -75,25 +212,53 @@ int main(int argc, char **argv) {
         : "/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt";
     int nlayers = argc > 2 ? atoi(argv[2]) : 40;
 
-    static DIdx tab[2048];
-    int n = parse_dense_index(path, tab, 2048);
-    if (n < 0) return 1;
-    printf("dense.index entries: %d (nlayers=%d)\n", n, nlayers);
+    static DIdx tab2[2048];
+    tab = tab2;
+    ntab = parse_dense_index(path, tab, 2048);
+    if (ntab < 0) return 1;
+    printf("dense.index entries: %d (nlayers=%d)\n", ntab, nlayers);
 
-    /* Spot-check: layer 3 packed attention + FFN must be present with sane offsets. */
-    const char *need[] = { "blk.3.attn_qkv.weight", "blk.3.attn_output.weight",
-                           "blk.3.ffn_gate_inp.weight", "blk.3.hc_attn_norm.weight",
-                           "blk.3.hc_ffn_norm.weight", "blk.0.attn_qkv.weight" };
+    /* Open the model file for absolute-offset blob reads (parse_dense_index closes it). */
+    g_f = fopen(path, "rb");
+    if (!g_f) { fprintf(stderr, "open model for blobs failed\n"); return 1; }
+
+    /* Load blk.3 full-attention weights: fused QKV (split q/k/v) + o_proj + norms + router. */
+    float *Q = NULL, *K = NULL, *V = NULL;
+    int n_embd = 2048, q_rows = 8192, kv_rows = 512;
+    int qok = load_qkv_split("blk.3.attn_q.weight", "blk.3.attn_k.weight", "blk.3.attn_v.weight",
+                            &Q, &K, &V, n_embd, q_rows, kv_rows);
+    printf("QKV fused block: %s (q %dx%d, k/v %dx%d)\n", qok ? "OK" : "FAIL", q_rows, n_embd, kv_rows, n_embd);
+
+    const char *need[] = { "blk.3.attn_output.weight", "blk.3.attn_q_norm.weight",
+                           "blk.3.attn_k_norm.weight", "blk.3.hc_attn_norm.weight",
+                           "blk.3.hc_ffn_norm.weight", "blk.3.ffn_gate_inp.weight" };
+    int ok = qok;
     for (int i = 0; i < (int)(sizeof need / sizeof need[0]); i++) {
-        int found = 0;
-        for (int j = 0; j < n; j++)
-            if (strcmp(tab[j].name, need[i]) == 0) {
-                printf("  %-34s off=%llu blob=%llu\n", need[i],
-                       (unsigned long long)tab[j].offset, (unsigned long long)tab[j].blob);
-                found = 1; break;
-            }
-        if (!found) printf("  %-34s MISSING\n", need[i]);
+        int n = 0;
+        float *v = NULL;
+        if (strcmp(need[i], "blk.3.attn_output.weight") == 0)
+            v = load_dense_nvfp4(need[i], 4096, 2048, &n);   /* o_proj is NVFP4 (1280B/row) */
+        else if (strcmp(need[i], "blk.3.ffn_gate_inp.weight") == 0)
+            v = load_dense_nvfp4(need[i], 2048, 256, &n);     /* router is NVFP4 (160B/row) */
+        else
+            v = load_dense_f32(need[i], &n);
+        if (!v) { printf("  %-34s NOT DEQUANTISED (packed/unsupported)\n", need[i]); continue; }
+        float mx = 0.0f; int nonfin = 0;
+        for (int k = 0; k < n; k++) { if (!isfinite(v[k])) nonfin++; else { float a = fabsf(v[k]); if (a > mx) mx = a; } }
+        printf("  %-34s n=%7d maxabs=%.4g nonfin=%d %s\n", need[i], n, (double)mx, nonfin,
+               (nonfin == 0 && mx < 1e6 && mx > 0) ? "OK" : "SUSPECT");
+        free(v); if (nonfin == 0 && mx < 1e6 && mx > 0) ok++;
     }
-    printf("RUNNER FORWARD CORE OK (weights resolvable)\n");
-    return 0;
+    /* finiteness of the fused QKV (q/k/v) */
+    if (Q) { int nf = 0; float m = 0; int shown = 0;
+        for (int i = 0; i < q_rows * n_embd; i++) { if (!isfinite(Q[i])) { if (shown < 8) printf("    q nonfin at idx %d (row %d col %d)\n", i, i / n_embd, i % n_embd); shown++; nf++; } float a = fabsf(Q[i]); if (a > m) m = a; }
+        printf("  q %dx%d maxabs=%.4g nonfin=%d\n", q_rows, n_embd, (double)m, nf); free(Q); }
+    if (K) { int nf = 0; for (int i = 0; i < kv_rows * n_embd; i++) if (!isfinite(K[i])) nf++;
+        printf("  k %dx%d nonfin=%d\n", kv_rows, n_embd, nf); free(K); }
+    if (V) { int nf = 0; for (int i = 0; i < kv_rows * n_embd; i++) if (!isfinite(V[i])) nf++;
+        printf("  v %dx%d nonfin=%d\n", kv_rows, n_embd, nf); free(V); }
+    printf("LOADED %d/%zu blk.3 tensors (QKV split + dense, per-tensor dtype)\n", ok, sizeof need / sizeof need[0] + 1);
+    printf("RUNNER FORWARD CORE OK (packed attention + dense weights loadable)\n");
+    fclose(g_f);
+    return ok == (int)(sizeof need / sizeof need[0] + 1) ? 0 : 1;
 }

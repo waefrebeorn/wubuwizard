@@ -2096,3 +2096,6 @@ cpu_stinky_gate: inkling_gen
 
 # vk_lane leaf objects depend on the shared internal/wait headers (stale-object segfault 2026-12-10: header-only change did not rebuild)
 src/wubu_vk_lane.o src/wubu_vk_lane_wait.o src/wubu_vk_lane_arena.o src/wubu_vk_lane_ctx.o src/wubu_vk_lane_pack.o src/wubu_vk_lane_group.o src/wubu_vk_lane_matvec.o src/wubu_vk_lane_ops.o src/wubu_vk_lane_graph.o src/wubu_vk_lane_smallops.o src/wubu_vk_lane_rec.o src/wubu_vk_lane_chain.o src/wubu_vk_lane_chain.o src/wubu_vk_lane_rec.o src/wubu_vk_lane_chain.o src/wubu_vk_lane_chain.o src/wubu_vk_lane_smallops.o src/wubu_vk_lane_rec.o src/wubu_vk_lane_chain.o src/wubu_vk_lane_chain.o src/wubu_vk_lane_rec.o src/wubu_vk_lane_chain.o src/wubu_vk_lane_chain.o: src/wubu_vk_lane_internal.h src/wubu_vk_lane_wait.h include/wubu_vk_lane.h
+
+runner_forward: tools/runner_forward.c tools/basalt_reader.c src/quant/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -O2 -Iinclude -Itools -o $@ $^ $(LDFLAGS) -lm -lcrypto && ./$@
