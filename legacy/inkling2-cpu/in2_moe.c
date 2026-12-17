@@ -17,6 +17,19 @@
 #include "wubu_vk_lane.h"   /* iq_group_union/collect for the DN visit path */
 #include "wubu_iq2q8.h"     /* in2_q8k_blk / in2_q8k_quantise (shared with the forward) */
 
+/* The exact-lane knobs must reach the MoE projections, not only the dense lane.
+ * IN2_NO_QA8/IN2_NO_EXPERT_Q8 ask for true f32 (oracle parity); the fused q8-activation
+ * matvec (in2_matvec_quant_mt) is the default fast path and was NOT gated here, so the
+ * "exact" lane still ran the quantized NVFP4/Q2_0 down and scored ~2e-1. When either
+ * knob is set, force the staged f32 path (in2_dequant_slice + in2_matvec) instead. */
+static int in2_exact_lane(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+        cached = (getenv("IN2_NO_QA8") != NULL || getenv("IN2_NO_EXPERT_Q8") != NULL);
+    return cached;
+}
+
 void *in2_cuda_mod(void)   /* de-staticed: the forward's init cluster also calls it */
 {
     /* VULKAN IS THE BACKEND. Every CUDA entry point in this file -- the expert group, the multi-expert down, the lane
@@ -2262,7 +2275,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * 5-token forward 47,495 ms staged against 42,774 ms fused. The predicted 5x saving in element work
              * did not materialise because element count was never the binding cost. Kept unconditional, since
              * the measurement beat the reasoning. */
-            if (!getenv("IN2_STAGE")) {
+            if (!getenv("IN2_STAGE") && !in2_exact_lane()) {
                 const double _kt = in2_now();
 in2_moe_path[4]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=4 il=%d\n", il);
                 const int ra = in2_matvec_quant_mt(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d,
