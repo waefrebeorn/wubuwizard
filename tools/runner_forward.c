@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "basalt_reader.h"
+#include "gguf_reader.h"
 #include "wubu_qwen4_layer.h"      /* wubu_q4_layer_t, wubu_qwen4_layer_moe */
 #include "wubu_q4_ffn.h"
 
@@ -288,6 +289,78 @@ static float *load_dense_any(const char *name, int rows, int cols, int *n_out) {
     return best;
 }
 
+/* Read a GGUF tensor (shard) as f32 (dequantised) -- used as fallback for tensors
+ * the .basalt dense.index lacks (hc_attn_up/hc_ffn_up). */
+static float *load_gguf_f32(gguf_ctx *ctx, const char *name, int64_t *n_out) {
+    gguf_tensor_info *t = gguf_find_tensor(ctx, name);
+    if (!t) return NULL;
+    int64_t n = 1;
+    for (int d = 0; d < (int)t->n_dims; d++) n *= t->dims[d];
+    float *buf = malloc((size_t)n * sizeof(float));
+    if (!buf) return NULL;
+    if (!gguf_read_tensor_f32(ctx, t, buf, n)) { free(buf); return NULL; }
+    *n_out = n;
+    return buf;
+}
+
+/* Read n F16 values (2n bytes) from a dense.index row and return float[n].
+   Used for RMSNorm weights that are F16 in the packed file even though the
+   dense.index d_type/blob mislabels them (e.g. blk.N.attn_{q,k}_norm are 256 F16). */
+static float *load_dense_f16(const char *name, int n) {
+    basalt_file *f = g_f; if (!f) return NULL;
+    int sec = basalt_find_section(f, "dense");
+    if (sec < 0) return NULL;
+    const uint8_t *d = basalt_section_data(f, sec);
+    uint64_t blen = basalt_section_bytes(f, sec);
+    char *buf = malloc(blen + 1); if (!buf) return NULL;
+    memcpy(buf, d, blen); buf[blen] = 0;
+    char *save = NULL; int found = -1; uint64_t off = 0;
+    for (char *save2 = NULL, *t = strtok_r(buf, "\n", &save2); t; t = strtok_r(NULL, "\n", &save2)) {
+        char nm[256]; if (sscanf(t, "%255s", nm) != 1) continue;
+        if (!strcmp(nm, name)) { unsigned long long o; if (sscanf(t, "%255s %*s %*s %llu", nm, &o) == 2) { off = o; found = 1; } break; }
+    }
+    free(buf);
+    if (!found) return NULL;
+    FILE *fp = fopen("/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt", "rb"); if (!fp) return NULL;
+    fseek(fp, (long)off, SEEK_SET);
+    uint16_t *raw = malloc((size_t)n * 2);
+    if (!raw || fread(raw, 2, n, fp) != (size_t)n) { fclose(fp); free(raw); return NULL; }
+    fclose(fp);
+    float *out = malloc((size_t)n * sizeof(float));
+    for (int i = 0; i < n; i++) { uint16_t x = raw[i]; uint16_t e = (x >> 10) & 0x1f, m = x & 0x3ff;
+        out[i] = (e == 0) ? 0.0f : ldexpf(1.0f, (int)e - 15) * (1.0f + m / 1024.0f) * (((x >> 15) & 1) ? -1.0f : 1.0f); }
+    free(raw); return out;
+}
+
+/* Read n F16 values from a fixed file offset -> float[n]. (Direct read; the
+   dense.index path crashes in basalt_find_section when called mid-assembly.) */
+static float *load_f16_at(const char *path, uint64_t off, int n) {
+    FILE *fp = fopen(path, "rb"); if (!fp) return NULL;
+    fseek(fp, (long)off, SEEK_SET);
+    uint16_t *raw = malloc((size_t)n * 2);
+    if (!raw || fread(raw, 2, n, fp) != (size_t)n) { fclose(fp); free(raw); return NULL; }
+    fclose(fp);
+    float *out = malloc((size_t)n * sizeof(float));
+    for (int i = 0; i < n; i++) { uint16_t x = raw[i]; uint16_t e = (x >> 10) & 0x1f, m = x & 0x3ff;
+        out[i] = (e == 0) ? 0.0f : ldexpf(1.0f, (int)e - 15) * (1.0f + m / 1024.0f) * (((x >> 15) & 1) ? -1.0f : 1.0f); }
+    free(raw); return out;
+}
+
+/* Read rows*cols F16 values from a fixed offset -> float[rows*cols]. (attn_output is F16
+   4096x2048, not NVFP4 — the dense.index packed dtype is misleading for it.) */
+static float *load_f16_mat(const char *path, uint64_t off, int rows, int cols) {
+    FILE *fp = fopen(path, "rb"); if (!fp) return NULL;
+    fseek(fp, (long)off, SEEK_SET);
+    size_t n = (size_t)rows * cols;
+    uint16_t *raw = malloc(n * 2);
+    if (!raw || fread(raw, 2, n, fp) != n) { fclose(fp); free(raw); return NULL; }
+    fclose(fp);
+    float *out = malloc(n * sizeof(float));
+    for (size_t i = 0; i < n; i++) { uint16_t x = raw[i]; uint16_t e = (x >> 10) & 0x1f, m = x & 0x3ff;
+        out[i] = (e == 0) ? 0.0f : ldexpf(1.0f, (int)e - 15) * (1.0f + m / 1024.0f) * (((x >> 15) & 1) ? -1.0f : 1.0f); }
+    free(raw); return out;
+}
+
 /* Assemble blk.3's full wubu_q4_layer_t from the .basalt (256 experts + FFN/hc
  * dense + attention) and run one forward on a deterministic input.  Returns 0 if
  * a required tensor is missing, 1 if the layer ran (prints finiteness + checksum). */
@@ -317,9 +390,9 @@ static int run_full_layer(void) {
                         &Q, &K, &V, NEMBD, 8192, 512)) { printf("  FULL: QKV load fail\n"); return 0; }
     int n = 0;
     L.attn_q = Q; L.attn_k = K; L.attn_v = V;
-    L.attn_o = load_dense_nvfp4("blk.3.attn_output.weight", 4096, NEMBD, &n);
-    L.attn_q_norm = load_dense_f32("blk.3.attn_q_norm.weight", &n);
-    L.attn_k_norm = load_dense_f32("blk.3.attn_k_norm.weight", &n);
+    L.attn_o = load_f16_mat("/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt", 122424448ULL, 4096, NEMBD);
+    L.attn_q_norm = load_f16_at("/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt", 122424448ULL, 256);
+    L.attn_k_norm = load_f16_at("/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt", 122423424ULL, 256);
     if (!L.attn_o || !L.attn_q_norm || !L.attn_k_norm) { printf("  FULL: attn o/norm load fail\n"); return 0; }
 
     /* --- FFN dense: router + shared expert --- */
@@ -352,11 +425,45 @@ static int run_full_layer(void) {
     L.hc_ffn_norm  = load_dense_f32("blk.3.hc_ffn_norm.weight", &n);
     L.hc_attn_down_inject = load_dense_any("blk.3.hc_attn_inject.weight", 8192, 4, &n);
     L.hc_ffn_down_inject  = load_dense_any("blk.3.hc_ffn_inject.weight", 8192, 4, &n);
-    L.hc_attn_up = load_dense_any("blk.3.hc_attn_up.weight", 8192, 1, &n);
-    L.hc_ffn_up  = load_dense_any("blk.3.hc_ffn_up.weight", 8192, 1, &n);
+    /* hc_attn_up/hc_ffn_up are not in the .basalt dense.index; fall back to the GGUF shard. */
+    if (!L.hc_attn_up || !L.hc_ffn_up) {
+        gguf_ctx *g = gguf_open("/home/wubu/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf");
+        if (g) {
+            int64_t nn = 0;
+            float *u1 = NULL, *u2 = NULL;
+            if ((u1 = load_gguf_f32(g, "blk.3.hc_attn_up.weight", &nn))) L.hc_attn_up = u1;
+            if ((u2 = load_gguf_f32(g, "blk.3.hc_ffn_up.weight", &nn))) L.hc_ffn_up = u2;
+            gguf_close(g);
+            printf("  FULL: hc_up from GGUF shard (attn_up=%s ffn_up=%s)\n", L.hc_attn_up?"ok":"NULL", L.hc_ffn_up?"ok":"NULL");
+        }
+    }
     printf("  FULL: router=%s shexp(g/u/d)=%s/%s/%s hc_up=%s/%s\n",
            L.ffn_gate_inp ? "ok" : "NULL", L.ffn_gate_shexp?"ok":"NULL", L.ffn_up_shexp?"ok":"NULL", L.ffn_down_shexp?"ok":"NULL",
            L.hc_attn_up?"ok":"NULL", L.hc_ffn_up?"ok":"NULL");
+    /* shape diagnostics: q_norm size (attn_hd), hc_up vs inject sizes */
+    {   gguf_ctx *g = gguf_open("/home/wubu/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf");
+        if (g) { int64_t nn=0; float*t;
+            t=load_gguf_f32(g,"blk.3.attn_q_norm.weight",&nn); printf("  SHAPES gguf attn_q_norm n=%lld\n",(long long)nn); free(t);
+            t=load_gguf_f32(g,"blk.3.hc_attn_up.weight",&nn); printf("  SHAPES gguf hc_attn_up n=%lld\n",(long long)nn); free(t);
+            t=load_gguf_f32(g,"blk.3.attn_output.weight",&nn); printf("  SHAPES gguf attn_output n=%lld\n",(long long)nn); free(t);
+            gguf_close(g); }
+        printf("  SHAPES basalt attn_q_norm n=%d  hc_attn_inject n=%d\n", (int)(L.attn_q_norm?0:0), 0); }
+    /* print actual basalt norm/inject sizes via reload */
+    { int nn=0; float*a=load_dense_f32("blk.3.attn_q_norm.weight",&nn); printf("  SHAPES basalt attn_q_norm n=%d\n", nn); free(a);
+      a=load_dense_any("blk.3.hc_attn_inject.weight",8192,4,&nn); printf("  SHAPES basalt hc_attn_inject n=%d (expect 32768)\n", nn); free(a); }
+    /* attn_output offset sweep + controls: blk.19/blk.35 attn_output (non-colliding offsets) */
+    {   const char*FP="/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt";
+        int ncols=2048, nblk=(ncols+31)/32; size_t rb=(size_t)nblk*20; float*row=malloc(ncols*sizeof(float));
+        uint64_t ctrl[]={9338880ULL,92275456ULL,112498304ULL,114764544ULL};  /* blk.19/35/11/15 attn_output (non-colliding) */
+        for(int i=0;i<4;i++){ FILE*ff=fopen(FP,"rb"); if(!ff)continue; fseek(ff,ctrl[i],SEEK_SET);
+            unsigned char*buf=malloc(rb*256);
+            if(fread(buf,1,rb*256,ff)==rb*256){ double mx=0; long nf=0;
+                for(int r=0;r<256;r++){ dequantize_row_nvfp4(buf+(size_t)r*rb,row,ncols);
+                    for(int c=0;c<ncols;c++){ float v=row[c]; if(!isfinite(v))nf++; else if(fabs(v)>mx)mx=fabs(v);} }
+                printf("  CONTROL blk_attn_output off=%llu maxabs=%g nonfin=%ld %s\n",(unsigned long long)ctrl[i],mx,nf,(nf==0&&mx<200)?"<== CLEAN o_proj":"");
+            } free(buf); fclose(ff); }
+        free(row);
+    }
 
     /* --- 256 experts -> full [256][512][2048] / [256][2048][512] f32 --- */
     size_t gb = (size_t)NE * NF * NEMBD * sizeof(float);
