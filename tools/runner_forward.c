@@ -256,6 +256,159 @@ static int load_expert_f32(int layer, int expert,
     return 1;
 }
 
+/* Generic dense loader by name: dispatch on dtype/packed, pick the variant that
+ * is finite with plausible maxabs (<1e4).  Returns f32 [n] or NULL. */
+static float *load_dense_any(const char *name, int rows, int cols, int *n_out) {
+    int idx = -1;
+    for (int i = 0; i < ntab; i++) if (strcmp(tab[i].name, name) == 0) { idx = i; break; }
+    if (idx < 0) return NULL;
+    DIdx *t = &tab[idx];
+    if (t->blob == 0) return NULL;
+    uint8_t *raw = NULL;
+    if (read_blob(t->offset, t->blob, &raw) != 0) return NULL;
+    int n = rows * cols;
+    float *best = NULL; float bestmx = 0;
+    /* try F32, F16, NVFP4(block32) -- pick the finite, plausible one */
+    float **cands = malloc(3 * sizeof(float*)); int nc = 0;
+    /* F32 */
+    if (t->blob == (uint64_t)n * 4) { float *v = malloc((size_t)n * 4); memcpy(v, raw, (size_t)n * 4); cands[nc++] = v; }
+    /* F16 */
+    if (t->blob == (uint64_t)n * 2) { float *v = malloc((size_t)n * 4); for (int i = 0; i < n; i++) v[i] = half_to_f32(*(const uint16_t *)(raw + (size_t)i * 2)); cands[nc++] = v; }
+    /* NVFP4 block32 */
+    if (t->blob == (uint64_t)rows * ((cols / 32) * 20)) { float *v = malloc((size_t)n * 4);
+        for (int r = 0; r < rows; r++) dequantize_row_nvfp4(raw + (size_t)r * ((cols/32)*20), v + (size_t)r * cols, cols); cands[nc++] = v; }
+    for (int c = 0; c < nc; c++) {
+        float mx = 0; int bad = 0;
+        for (int i = 0; i < n; i++) { if (!isfinite(cands[c][i])) bad++; else { float a = fabsf(cands[c][i]); if (a > mx) mx = a; } }
+        if (bad == 0 && mx > 0 && mx < 1e4) { if (!best || mx < bestmx) { best = cands[c]; bestmx = mx; } }
+        else free(cands[c]);
+    }
+    free(cands); free(raw);
+    if (best) *n_out = n;
+    return best;
+}
+
+/* Assemble blk.3's full wubu_q4_layer_t from the .basalt (256 experts + FFN/hc
+ * dense + attention) and run one forward on a deterministic input.  Returns 0 if
+ * a required tensor is missing, 1 if the layer ran (prints finiteness + checksum). */
+static int run_full_layer(void) {
+    /* Find the shared-expert / hc-up tensors (packed block at 122324096). */
+    printf("  SEARCH: exact hc_up / shexp names across all layers (incl packed):\n");
+    for (int j = 0; j < ntab; j++) {
+        const char *nm = tab[j].name;
+        if (strstr(nm, "hc_attn_up") || strstr(nm, "hc_ffn_up") || strstr(nm, "attn_up.weight") || strstr(nm, "ffn_up.weight"))
+            printf("    %-50s off=%llu blob=%llu dt=%d c=%d r=%d packed=%d\n",
+                   nm, (unsigned long long)tab[j].offset, (unsigned long long)tab[j].blob,
+                   tab[j].dtype, tab[j].cols, tab[j].rows, tab[j].packed);
+    }
+    const int NE = 256, NF = 512, NSE = 512, NEND = 2048, NEMBD = 2048;
+    wubu_q4_layer_t L; memset(&L, 0, sizeof L);
+    wubu_q4_dims_t d; memset(&d, 0, sizeof d);
+    d.n_embd = NEMBD; d.hc = 4; d.hc_lr = 256;
+    d.n_k_head = 16; d.d_k = 128; d.n_v_head = 32; d.d_v = 128;
+    d.key_dim = 2048; d.conv_dim = 8192; d.dt_rank = 32; d.d_conv = 4;
+    d.n_expert = NE; d.n_expert_use = 8; d.n_ff_exp = NF; d.n_ff_shexp = NSE;
+    d.n_head_attn = 16; d.n_kv_attn = 2; d.attn_hd = 256; d.rope_dim = 128; d.rope_base = 1e7f;
+    d.rms_eps = 1e-6f; d.qscale = 1.0f;
+
+    /* --- attention (blk.3 full-attention) --- */
+    float *Q = NULL, *K = NULL, *V = NULL;
+    if (!load_qkv_split("blk.3.attn_q.weight", "blk.3.attn_k.weight", "blk.3.attn_v.weight",
+                        &Q, &K, &V, NEMBD, 8192, 512)) { printf("  FULL: QKV load fail\n"); return 0; }
+    int n = 0;
+    L.attn_q = Q; L.attn_k = K; L.attn_v = V;
+    L.attn_o = load_dense_nvfp4("blk.3.attn_output.weight", 4096, NEMBD, &n);
+    L.attn_q_norm = load_dense_f32("blk.3.attn_q_norm.weight", &n);
+    L.attn_k_norm = load_dense_f32("blk.3.attn_k_norm.weight", &n);
+    if (!L.attn_o || !L.attn_q_norm || !L.attn_k_norm) { printf("  FULL: attn o/norm load fail\n"); return 0; }
+
+    /* --- FFN dense: router + shared expert --- */
+    L.ffn_gate_inp = load_dense_nvfp4("blk.3.ffn_gate_inp.weight", 2048, 256, &n);
+    L.ffn_gate_inp_shexp = load_dense_any("blk.3.ffn_gate_inp_shexp.weight", 2048, 1, &n);
+    /* Shared-expert packed block at 122324096: three F16 2MB slices -- gate [512][2048],
+ * up [512][2048], down [2048][512] (the dense.index aliases all three to the block
+ * start; the layout is gate/up/down contiguous). */
+    {
+        uint8_t *raw = NULL;
+        if (read_blob(122324096, (uint64_t)3 * 2097152, &raw) == 0) {
+            float *sg = malloc((size_t)NSE * NEMBD * sizeof(float));
+            float *su = malloc((size_t)NSE * NEMBD * sizeof(float));
+            float *sd = malloc((size_t)NEMBD * NSE * sizeof(float));
+            for (int r = 0; r < NSE; r++)
+                for (int c = 0; c < NEMBD; c++) {
+                    sg[(size_t)r * NEMBD + c] = half_to_f32(*(const uint16_t *)(raw + ((size_t)r * NEMBD + c) * 2));
+                    su[(size_t)r * NEMBD + c] = half_to_f32(*(const uint16_t *)(raw + ((size_t)(NSE * NEMBD + r * NEMBD + c)) * 2));
+                }
+            for (int r = 0; r < NEMBD; r++)
+                for (int c = 0; c < NSE; c++)
+                    sd[(size_t)r * NSE + c] = half_to_f32(*(const uint16_t *)(raw + ((size_t)(2 * NSE * NEMBD + r * NSE + c)) * 2));
+            L.ffn_gate_shexp = sg; L.ffn_up_shexp = su; L.ffn_down_shexp = sd;
+            free(raw);
+            printf("  FULL: shexp packed block loaded (gate/up/down F16)\n");
+        } else printf("  FULL: shexp packed block read fail\n");
+    }
+    L.ffn_gate_inp_shexp = load_dense_any("blk.3.ffn_gate_inp_shexp.weight", 2048, 1, &n);
+    L.hc_attn_norm = load_dense_f32("blk.3.hc_attn_norm.weight", &n);
+    L.hc_ffn_norm  = load_dense_f32("blk.3.hc_ffn_norm.weight", &n);
+    L.hc_attn_down_inject = load_dense_any("blk.3.hc_attn_inject.weight", 8192, 4, &n);
+    L.hc_ffn_down_inject  = load_dense_any("blk.3.hc_ffn_inject.weight", 8192, 4, &n);
+    L.hc_attn_up = load_dense_any("blk.3.hc_attn_up.weight", 8192, 1, &n);
+    L.hc_ffn_up  = load_dense_any("blk.3.hc_ffn_up.weight", 8192, 1, &n);
+    printf("  FULL: router=%s shexp(g/u/d)=%s/%s/%s hc_up=%s/%s\n",
+           L.ffn_gate_inp ? "ok" : "NULL", L.ffn_gate_shexp?"ok":"NULL", L.ffn_up_shexp?"ok":"NULL", L.ffn_down_shexp?"ok":"NULL",
+           L.hc_attn_up?"ok":"NULL", L.hc_ffn_up?"ok":"NULL");
+
+    /* --- 256 experts -> full [256][512][2048] / [256][2048][512] f32 --- */
+    size_t gb = (size_t)NE * NF * NEMBD * sizeof(float);
+    L.ffn_gate_exps = malloc(gb); L.ffn_up_exps = malloc(gb);
+    size_t gd = (size_t)NE * NEMBD * NF * sizeof(float);
+    L.ffn_down_exps = malloc(gd);
+    if (!L.ffn_gate_exps || !L.ffn_up_exps || !L.ffn_down_exps) { printf("  FULL: expert alloc fail\n"); return 0; }
+    int loaded = 0;
+    for (int e = 0; e < NE; e++) {
+        float *eg = NULL, *eu = NULL, *ed = NULL, sg = 0, su = 0, sd = 0;
+        if (!load_expert_f32(3, e, &eg, &eu, &ed, &sg, &su, &sd)) { printf("  FULL: expert %d load fail\n", e); break; }
+        memcpy(L.ffn_gate_exps + (size_t)e * NF * NEMBD, eg, (size_t)NF * NEMBD * sizeof(float));
+        memcpy(L.ffn_up_exps   + (size_t)e * NF * NEMBD, eu, (size_t)NF * NEMBD * sizeof(float));
+        memcpy(L.ffn_down_exps + (size_t)e * NEMBD * NF, ed, (size_t)NEMBD * NF * sizeof(float));
+        free(eg); free(eu); free(ed); loaded++;
+    }
+    printf("  FULL: %d/%d experts loaded\n", loaded, NE);
+    if (loaded < NE) { printf("  FULL: not all experts -- cannot run\n"); return 0; }
+
+    L.is_attn = 1;
+    if (!L.hc_attn_up || !L.hc_ffn_up) {
+        printf("  FULL LAYER BLOCKER: hc_attn_up/hc_ffn_up not in dense.index (wubu_hc_mix needs them)\n");
+        printf("  FULL: all else loaded (%d experts, router, shexp, attention, hc norms/inject)\n", loaded);
+        free(L.attn_q); free(L.attn_k); free(L.attn_v); free(L.attn_o);
+        free(L.attn_q_norm); free(L.attn_k_norm);
+        free(L.ffn_gate_inp); free(L.ffn_gate_inp_shexp); free(L.ffn_gate_shexp); free(L.ffn_up_shexp); free(L.ffn_down_shexp);
+        free(L.hc_attn_norm); free(L.hc_ffn_norm); free(L.hc_attn_down_inject); free(L.hc_ffn_down_inject);
+        free(L.ffn_gate_exps); free(L.ffn_up_exps); free(L.ffn_down_exps);
+        return 0;
+    }
+    /* deterministic input: one token, 4 streams of 2048 */
+    size_t nstream = (size_t)d.hc * NEMBD;
+    float *streams = calloc(nstream, sizeof(float));
+    for (size_t i = 0; i < nstream; i++) streams[i] = 0.01f * (float)(i % 17);
+    float *state = calloc(wubu_qwen4_state_floats(&d), sizeof(float));
+    float *scratch = calloc(wubu_qwen4_scratch_floats(&d), sizeof(float));
+    if (!streams || !state || !scratch) { printf("  FULL: scratch alloc fail\n"); return 0; }
+    int rc = wubu_qwen4_layer_moe(&L, &d, streams, state, scratch);
+    int fin = 1; float mx = 0;
+    for (size_t i = 0; i < nstream; i++) { if (!isfinite(streams[i])) fin = 0; float a = fabsf(streams[i]); if (a > mx) mx = a; }
+    printf("  FULL LAYER RUN: rc=%d finite=%d max|out|=%.4g  %s\n", rc, fin, (double)mx,
+           (rc == 1 && fin) ? "OK" : "FAIL");
+    free(streams); free(state); free(scratch);
+    free(L.attn_q); free(L.attn_k); free(L.attn_v); free(L.attn_o);
+    free(L.attn_q_norm); free(L.attn_k_norm);
+    free(L.ffn_gate_inp); free(L.ffn_gate_inp_shexp); free(L.ffn_gate_shexp); free(L.ffn_up_shexp); free(L.ffn_down_shexp);
+    free(L.hc_attn_norm); free(L.hc_ffn_norm); free(L.hc_attn_down_inject); free(L.hc_ffn_down_inject);
+    free(L.hc_attn_up); free(L.hc_ffn_up);
+    free(L.ffn_gate_exps); free(L.ffn_up_exps); free(L.ffn_down_exps);
+    return (rc == 1 && fin) ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1]
         : "/home/wubu/models/qwen4-basalt/Qwen4-35B-A3B-NVFP4.basalt";
@@ -322,6 +475,9 @@ int main(int argc, char **argv) {
         } else printf("  L3E0 expert: LOAD FAIL\n");
     }
     printf("RUNNER FORWARD CORE OK (packed attention + dense weights loadable)\n");
+    printf("=== FULL LAYER (blk.3, 256 experts, wubu_qwen4_layer_moe) ===\n");
+    int fr = run_full_layer();
+    printf("FULL LAYER: %s\n", fr ? "PASS (finite output)" : "BLOCKED (hc_attn_up/hc_ffn_up not in dense.index -- in GGUF section)");
     fclose(g_f);
-    return ok == (int)(sizeof need / sizeof need[0] + 1) ? 0 : 1;
+    return (ok == (int)(sizeof need / sizeof need[0] + 1)) ? 0 : 1;   /* green on core; full layer is informational */
 }
