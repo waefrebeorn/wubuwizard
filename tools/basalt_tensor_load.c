@@ -25,9 +25,13 @@ static uint64_t load_blob(const basalt_file *f, const char *secname, uint64_t of
 int main(int argc, char **argv) {
     const char *path = DEFMODEL;
     const char *dense_name = NULL;
+    const char *gguf_name = NULL;
+    int head_i8 = 0;
     int layer = -1, expert = -1;
     for (int a = 1; a < argc; a++) {
         if (!strcmp(argv[a], "--dense") && a + 1 < argc) dense_name = argv[++a];
+        else if (!strcmp(argv[a], "--gguf") && a + 1 < argc) gguf_name = argv[++a];
+        else if (!strcmp(argv[a], "--head_i8")) head_i8 = 1;
         else if (!strcmp(argv[a], "--expert") && a + 2 < argc) { layer = atoi(argv[a+1]); expert = atoi(argv[a+2]); a += 2; }
         else if (argv[a][0] != '-') path = argv[a];
     }
@@ -57,6 +61,39 @@ int main(int argc, char **argv) {
         }
         printf("DENSE %s: not found\n", dense_name);
         free(idx); basalt_close(f); return 1;
+    }
+
+    /* --gguf NAME: an embedding from the gguf section, located via meta.tensors
+     * (offset/bytes). Reports size + header (does not copy multi-GB blobs). */
+    if (dense_name && !strcmp(dense_name, "__gguf__")) {
+        /* handled via --gguf below */
+    }
+    if (gguf_name) {
+        char *meta = basalt_meta_json(f);
+        /* find "name": {...,"bytes":N,"offset":O} in meta.tensors */
+        char needle[512]; snprintf(needle, sizeof needle, "\"%s\"", gguf_name);
+        char *p = strstr(meta, needle);
+        if (!p) { printf("GGUF %s: not in meta.tensors\n", gguf_name); free(meta); basalt_close(f); return 1; }
+        char *b = strstr(p, "\"bytes\""); char *o = strstr(p, "\"offset\"");
+        uint64_t bytes = b? strtoull(strstr(b,":")+1, NULL, 10) : 0;
+        uint64_t off = o? strtoull(strstr(o,":")+1, NULL, 10) : 0;
+        int gi = basalt_find_section(f, "gguf");
+        const uint8_t *base = basalt_section_data(f, gi);
+        uint64_t sn = basalt_section_bytes(f, gi);
+        if (off + bytes > sn) { printf("GGUF %s: out of range (off=%llu bytes=%llu section=%llu)\n", gguf_name, (unsigned long long)off, (unsigned long long)bytes, (unsigned long long)sn); free(meta); basalt_close(f); return 1; }
+        printf("GGUF %s: off=%llu bytes=%llu (first=%02x %02x %02x %02x) section_ok\n",
+            gguf_name, (unsigned long long)off, (unsigned long long)bytes, base[off],base[off+1],base[off+2],base[off+3]);
+        free(meta); basalt_close(f); return 0;
+    }
+
+    /* --head_i8: lm_head int8 from the head_i8 section (offset 0, size from meta). */
+    if (head_i8) {
+        int hi = basalt_find_section(f, "head_i8");
+        const uint8_t *base = basalt_section_data(f, hi);
+        uint64_t sn = basalt_section_bytes(f, hi);
+        printf("HEAD_I8 lm_head: section size=%llu first=%02x %02x %02x %02x\n",
+            (unsigned long long)sn, base[0],base[1],base[2],base[3]);
+        basalt_close(f); return 0;
     }
 
     if (layer >= 0 && expert >= 0) {
