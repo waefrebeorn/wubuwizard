@@ -575,6 +575,10 @@ test_eg75_sparse_retrieve: tools/test_eg75_sparse_retrieve.c src/wubu_sparse_ret
 test_eg73_suffix_spec: tools/test_eg73_suffix_spec.c src/wubu_suffix_spec.c
 	$(CC) $(CFLAGS) -o $@ $^ -lws2_32 -ladvapi32 -lkernel32 -luser32 -fopenmp -lm -static
 
+# EG-73b: corpus suffix drafter -- frequency proposal + per-slot acceptance.
+test_eg73b_suffix_draft: tools/tests/test_eg73b_suffix_draft.c src/wubu_suffix_draft.c
+	$(CC) $(CFLAGS) -o $@ $^ -lws2_32 -ladvapi32 -lkernel32 -luser32 -fopenmp -lm -static
+
 # EG-25b: token recycling from verified chains.
 test_eg25_recycle: tools/test_eg25_recycle.c src/wubu_token_recycle.c
 	$(CC) $(CFLAGS) -o $@ $^ -lws2_32 -ladvapi32 -lkernel32 -luser32 -fopenmp -lm -static
