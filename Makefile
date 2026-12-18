@@ -1223,6 +1223,13 @@ test_eg134_x25519: ../runtime/wubu_x25519_test.c ../runtime/wubu_x25519.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 	./$@
 
+# EG-135: AEAD (RFC 8439 §2.8.2, one-shot + streaming) + HKDF-SHA-256 (RFC 5869).
+# The test includes the chacha .c for the opaque streaming context; hkdf+sha256
+# are linked separately (-Isrc resolves the included .c and headers).
+test_eg135_crypto: tools/tests/test_eg135_crypto.c src/wubu_hkdf.c src/wubu_sha256.c
+	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ $^ $(LDFLAGS)
+	./$@
+
 # EG-132: DRY suffix-continuation penalty (arXiv:2608.22761 Eq. 1 / App. A).
 test_eg132_dry: tools/tests/test_eg132_dry.c src/wubu_dry.c src/wubu_sampler_chain.c
 	$(CC) $(CFLAGS_NOAVX) -o $@ $^ $(LDFLAGS)
