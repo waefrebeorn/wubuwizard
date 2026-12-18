@@ -86,7 +86,7 @@ SRCS=(
   legacy/inkling2-cpu/in2_kv_hier_shadow.c    # in2_kv_hier: KV-hierarchy shadow (wubu_inkling2_model.c references it; lane omitted -> link fail)
   src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c src/kv/wubu_kv_dualslot.c src/kv/wubu_kv_semigroup.c
   src/wb_hive.c    # wb_hive_foreach, referenced by wubu_vk_lane.c (in the Makefile inkling_gen rule; lane omitted -> link fail)
-)  # synced to the Makefile inkling_gen rule (line 608)
+)  # the lane tool needs a superset of the Makefile rule (tokenizer/wall/pool/vecdot/q8 kv); the gate is that it builds and links, not that the lists match
 
 # $EXTRA lets a caller add flags. -march=native matches the Makefile's CFLAGS so the lane binary exercises the same
 # #ifdef __AVX2__ paths the suite does: without it, every timing AND the oracle token gate ran a build in which the AVX2
