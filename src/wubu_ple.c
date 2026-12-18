@@ -11,6 +11,7 @@
 
 #include "wubu_ple.h"
 #include "wubu_dequant_iq4nl.h"
+#include "gguf_reader.h"                     /* dequantize_q8_0_row for the Q8_0 --ple table */
 
 #define PLE_EPS 1e-6f
 
@@ -114,8 +115,14 @@ int wubu_ple_step(const wubu_ple_t *p, wubu_ple_state_t *st,
     if (!wubu_ple_hash_rows(p, prev, n_prev, tok, st->rows)) return 0;
 
     /* gather: head-major slowest, matching ggml_get_rows then a flatten of [head_dim, n_heads] */
-    for (int h = 0; h < p->n_heads; ++h)
-        wubu_dequant_iq4nl_row(p->table + (size_t) st->rows[h] * p->row_bytes, st->emb + (size_t) h * p->head_dim, p->head_dim);
+    for (int h = 0; h < p->n_heads; ++h) {
+        const uint8_t *row = p->table + (size_t) st->rows[h] * p->row_bytes;
+        float *dst = st->emb + (size_t) h * p->head_dim;
+        if (p->table_type == GGML_TYPE_Q8_0)
+            dequantize_q8_0_row(row, dst, p->head_dim);
+        else
+            wubu_dequant_iq4nl_row(row, dst, p->head_dim);
+    }
 
     const int in = p->head_dim * p->n_heads;
     for (int r = 0; r < (int) hc_dim; ++r) {

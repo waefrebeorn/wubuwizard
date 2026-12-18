@@ -110,9 +110,12 @@ int main(int argc, char **argv)
         if (!c2 || !gguf_buffer_data(c2)) { fprintf(stderr, "shard 2 open failed\n"); return 2; }
         gguf_tensor_info *tt = gguf_find_tensor(c2, "per_layer_token_embd.weight");
         if (!tt) { fprintf(stderr, "per_layer_token_embd.weight not in shard 2\n"); return 2; }
-        if (tt->ggml_type != 20) { fprintf(stderr, "PLE table type %d, expected IQ4_NL\n", tt->ggml_type); return 2; }
+        if (tt->ggml_type != 20 && tt->ggml_type != GGML_TYPE_Q8_0) {
+            fprintf(stderr, "PLE table type %d, expected IQ4_NL (20) or Q8_0 (8)\n", tt->ggml_type); return 2;
+        }
         ple.table = (const uint8_t *) c2->data_blob + tt->data_offset;
-        ple.row_bytes = (size_t) (tt->dims[0] / 32) * 18;
+        ple.table_type = tt->ggml_type;
+        ple.row_bytes = gguf_raw_size(tt->ggml_type, tt->dims[0]);
         ple.n_rows = tt->dims[1];
         if (!wubu_ple_state_init(&ple, &plest)) { fprintf(stderr, "PLE state init failed\n"); return 2; }
         printf("PLE: table %lld rows x %zu B (%.1f GB), 16 rows/token\n",
@@ -325,6 +328,7 @@ int main(int argc, char **argv)
         const size_t rowb = (size_t) (n_in / 256) * 176;
         const uint8_t *wb = (const uint8_t *) c->data_blob + tw->data_offset;
         float *buf = malloc((size_t) n_in * sizeof(float));
+        float *logits = malloc((size_t) n_out * sizeof(float));
         float *ref = NULL; int64_t nlog = 0;
         snprintf(fh, sizeof fh, "result_output_Lg_0");
         ref = ldref(argv[2], fh, &nlog);
@@ -335,12 +339,24 @@ int main(int argc, char **argv)
             double acc = 0;
             for (int64_t i = 0; i < n_in; ++i) acc += (double) buf[i] * mixed[i];
             const float y = (float) acc;
+            logits[o] = y;
             if (y > amaxv) { amaxv = y; amax = (int) o; }
             if (ref && o < nlog) {
                 if (ref[o] > refv) { refv = ref[o]; ramax = (int) o; }
                 sa += (double) y * y; sb += (double) ref[o] * ref[o]; sab += (double) y * ref[o];
                 if (fabsf(y - ref[o]) > mx) mx = fabsf(y - ref[o]);
             }
+        }
+        /* dump full logits keyed to the table path so Q8_0 vs IQ4_NL can be diffed */
+        {
+            char base[256], tbl[256];
+            snprintf(tbl, sizeof tbl, "%s", argv[6] ? argv[6] : "table");
+            const char *b = strrchr(tbl, '/');
+            snprintf(base, sizeof base, "%s.logits.f32", b ? b + 1 : tbl);
+            FILE *lf = fopen(base, "wb");
+            if (lf) { fwrite(logits, sizeof(float), (size_t) n_out, lf); fclose(lf);
+                      printf("  dumped full logits -> %s (%ld floats)\n", base, (long) n_out); }
+            else printf("  (could not open %s for logits dump)\n", base);
         }
         printf("  logits: our argmax %d (%.6f)\n", amax, (double) amaxv);
         if (ref) {

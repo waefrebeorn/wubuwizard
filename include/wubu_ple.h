@@ -24,8 +24,9 @@ typedef struct {
     const float   *w_key, *w_value;            /* [n_embd, hc*n_embd] and [n_embd, n_embd] */
     const float   *w_norm_key, *w_norm_query, *w_norm_conv;   /* [n_embd, hc] each */
     const float   *w_conv1d;                   /* [kern, hc*n_embd], tap-major: w[t + kern*c] */
-    const uint8_t *table;                      /* IQ4_NL rows, head_dim elements each */
-    size_t         row_bytes;
+    const uint8_t *table;                      /* packed rows (IQ4_NL or Q8_0), head_dim elements each */
+    size_t         row_bytes;                 /* gguf_raw_size(table_type, head_dim): 18/32 B for IQ4_NL, 34/32 B for Q8_0 */
+    int            table_type;                /* GGML_TYPE_IQ4_NL (20) or GGML_TYPE_Q8_0 (8) */
     int64_t        n_rows;
     int32_t        eos_id;
     const uint64_t *mult;                      /* [ngram] */

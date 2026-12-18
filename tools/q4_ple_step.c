@@ -96,8 +96,9 @@ int main(int argc, char **argv)
     gguf_tensor_info *tt = gguf_find_tensor(c2, "per_layer_token_embd.weight");
     if (!tt) { fprintf(stderr, "no PLE table\n"); return 2; }
     p.table = (const uint8_t *) c2->data_blob + tt->data_offset;
+    p.table_type = tt->ggml_type;
     p.n_rows = tt->dims[1];
-    p.row_bytes = (size_t) (tt->dims[0] / 32) * 18;
+    p.row_bytes = gguf_raw_size(tt->ggml_type, tt->dims[0]);
 
     int64_t nh = 0;
     float *hidden = ld_ref(argv[3], "l_last0", &nh);
