@@ -17,6 +17,19 @@
 #include "wubu_vk_lane.h"   /* iq_group_union/collect for the DN visit path */
 #include "wubu_iq2q8.h"     /* in2_q8k_blk / in2_q8k_quantise (shared with the forward) */
 
+/* The exact-lane knobs must reach the MoE projections, not only the dense lane.
+ * IN2_NO_QA8/IN2_NO_EXPERT_Q8 ask for true f32 (oracle parity); the fused q8-activation
+ * matvec (in2_matvec_quant_mt) is the default fast path and was NOT gated here, so the
+ * "exact" lane still ran the quantized NVFP4/Q2_0 down and scored ~2e-1. When either
+ * knob is set, force the staged f32 path (in2_dequant_slice + in2_matvec) instead. */
+static int in2_exact_lane(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+        cached = (getenv("IN2_NO_QA8") != NULL || getenv("IN2_NO_EXPERT_Q8") != NULL);
+    return cached;
+}
+
 void *in2_cuda_mod(void)   /* de-staticed: the forward's init cluster also calls it */
 {
     /* VULKAN IS THE BACKEND. Every CUDA entry point in this file -- the expert group, the multi-expert down, the lane
@@ -534,7 +547,7 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                 /* ty 42 (Q2_0, q2_0_gemm_m) is served at 1e-3 across nb=1..121. ty 40 (NVFP4) is NOT: its kernel speaks a
                  * different push contract, so the card returns zeros for nb>1 and 8% low for nb=1. Decline 40 explicitly --
                  * a decline is honest, a zero is not. */
-                if (dn_grp && db_dn_grp) {
+                if (!in2_exact_lane() && dn_grp && db_dn_grp) {
                     int _e1 = e;
                     /* The lane owns ONE command buffer and ONE fence, so concurrent calls from the omp expert loop
                      * corrupt it -- measured as an immediate core dump right after "cooperative matrix: ENABLED".
@@ -601,8 +614,25 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                 /* the position kernel walks 32 positions per slab read (MAXPOS), the CPU call one per token */
                 in2_ph_bytes[L->down.info ? L->down.info->ggml_type : 0] +=
                     (_dn_g ? (double) ((nb + 31) / 32) : (double) nb) * (double) d * (double) DFF;
-                if (!_dn_g && in2_matvec_quant_nt(ctx, &L->down, (int64_t) e * d * DFF, Ae, nb, d, DFF, Oe)
-                    != WUBU_INKLING2_OK) bad = 1;
+                if (!_dn_g) {
+                                    if (in2_exact_lane()) {
+                                        /* exact lane: f32 batched down -- dequant the expert slab once, dot each position in f32.
+                                         * The default in2_matvec_quant_nt quantises the activation to q8 and is NOT gated by the
+                                         * exact knobs; that was the residual ~7.9e-4 on the batched 3-token real model. */
+                                        static _Thread_local float *g_dn_f32;
+                                        static _Thread_local size_t g_dn_f32_cap;
+                                        if (g_dn_f32_cap < (size_t)d * (size_t)DFF) {
+                                            free(g_dn_f32);
+                                            g_dn_f32 = (float *)malloc((size_t)d * (size_t)DFF * sizeof(float));
+                                            g_dn_f32_cap = g_dn_f32 ? (size_t)d * (size_t)DFF : 0;
+                                        }
+                                        if (g_dn_f32 && in2_dequant_slice(ctx, &L->down, (int64_t)e * d * DFF, (int64_t)d * DFF, g_dn_f32) == WUBU_INKLING2_OK) {
+                                            for (int i = 0; i < nb; ++i)
+                                                in2_matvec(g_dn_f32, Ae + (size_t)i * DFF, DFF, d, Oe + (size_t)i * d);
+                                        } else bad = 1;
+                                    } else if (in2_matvec_quant_nt(ctx, &L->down, (int64_t)e * d * DFF, Ae, nb, d, DFF, Oe)
+                                               != WUBU_INKLING2_OK) bad = 1;
+                                }
                 in2_ms_dn += in2_now() - _mt; _mt = in2_now();
             }
             if (!bad)
@@ -1802,7 +1832,27 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 int epos[64];
                 for (int k = 0; k < got; ++k) epos[k] = k;
                 int okb = 0;
-                if (arena_on && vbase) {
+                if (in2_exact_lane()) {
+                    /* exact lane: f32 grouped down -- dequant each expert slab, f32 dot. The in2_matvec_quant /
+                     * wubu_vk_iq_group_union paths below are quantized and ungated by the exact knobs; that was
+                     * the residual ~7.9e-4 on the n_tok>1 real model (the grouped down is the default path,
+                     * not the opt-in in2_moe_batch). */
+                    static _Thread_local float *g_dn_g;
+                    static _Thread_local size_t g_dn_g_cap;
+                    if (g_dn_g_cap < (size_t)d * (size_t)DFF) {
+                        free(g_dn_g);
+                        g_dn_g = (float *)malloc((size_t)d * (size_t)DFF * sizeof(float));
+                        g_dn_g_cap = g_dn_g ? (size_t)d * (size_t)DFF : 0;
+                    }
+                    if (g_dn_g) {
+                        int badg = 0;
+                        for (int k = 0; k < got; ++k) {
+                            if (in2_dequant_slice(ctx, &L->down, (int64_t)idx[k] * d * DFF, (int64_t)d * DFF, g_dn_g) != WUBU_INKLING2_OK) { badg = 1; break; }
+                            in2_matvec(g_dn_g, act + (size_t)k * DFF, DFF, d, eo + (size_t)k * d);
+                        }
+                        if (badg) bad = 1; else okb = 1;
+                    } else bad = 1;
+                } else if (arena_on && vbase) {
                     /* Strata Phase-3 shape: resident slabs dispatch on GPU (one CB, one submit per visit),
                      * misses fill-or-CPU. Fill is thin-pack + staged copy (~0.56ms steady), bounded by arena slots. */
                     static float *s_act, *s_eo;
@@ -2262,7 +2312,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * 5-token forward 47,495 ms staged against 42,774 ms fused. The predicted 5x saving in element work
              * did not materialise because element count was never the binding cost. Kept unconditional, since
              * the measurement beat the reasoning. */
-            if (!getenv("IN2_STAGE")) {
+            if (!getenv("IN2_STAGE") && !in2_exact_lane()) {
                 const double _kt = in2_now();
 in2_moe_path[4]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=4 il=%d\n", il);
                 const int ra = in2_matvec_quant_mt(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d,
