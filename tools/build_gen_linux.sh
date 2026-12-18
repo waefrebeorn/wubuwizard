@@ -84,7 +84,7 @@ SRCS=(
 # #ifdef __AVX2__ paths the suite does: without it, every timing AND the oracle token gate ran a build in which the AVX2
 # kernels were compiled out, and the vectorised IQ2_S kernel measured 2.47x in a bench but slower in an engine that had
 # no AVX2 to call. -ffast-math is deliberately NOT added: it can move parity digits and this binary is the token gate.
-CFLAGS_LANE="-O3 -std=c11 -march=native -funroll-loops -ftree-vectorize -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA -I include -I llama"
+CFLAGS_LANE="-O3 -std=c11 -march=native -funroll-loops -ftree-vectorize -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA -I include -I src -I llama"
 
 gcc $CFLAGS_LANE -o "$OUT" tools/inkling_gen.c "${SRCS[@]}" -lvulkan -ldl -lm
 # head_bench: the LM head alone, ms/call and MAC/s. End-to-end tok/s cannot resolve a 28 %-of-time component on a
