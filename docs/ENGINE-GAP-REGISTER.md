@@ -977,7 +977,7 @@ does. Bad capacities and NULL buffers are rejected. `test_eg73_suffix_spec:
 PASS`, exit 0; 30/30 stress runs clean. Corpus token ids are synthetic; no
 GPU-corpus or acceptance-rate result is claimed.
 
-| EG-73 | Suffix decoding from finished-request GPU corpus | **DONE (lookup gate)** — `src/wubu_suffix_spec.c/.h` + `test_eg73_suffix_spec`; evidence above. | vLLM `docs/features/speculative_decoding/suffix.md`; `vllm/v1/worker/gpu/spec_decode/suffix/speculator.py` | `test_eg73_suffix_spec` | L | corpus + frequency proposal + online per-slot acceptance |
+| EG-73 | Suffix decoding from finished-request GPU corpus | **DONE (lookup gate)** — `src/wubu_suffix_spec.c/.h` + `test_eg73_suffix_spec`; evidence above. | vLLM `docs/features/speculative_decoding/suffix.md`; `vllm/v1/worker/gpu/spec_decode/suffix/speculator.py` | `test_eg73_suffix_spec` | L | EG-73b done (ac18177b): `src/wubu_suffix_draft.c/.h` + `test_eg73b_suffix_draft` -- frequency proposal, longest-suffix priority, per-slot EMA, hard caps; GATE PASS 0 failures, parity bit-identical at 160/160 accepted, cross-builds as PE32+ under Makefile.win |
 **EG-74 evidence (2026-11-23):** `mingw32-make -f Makefile.win test_eg74_selector`
 gates the DFlash2/LiliCorr selector: with p_min=0.05 it keeps candidates
 [0 1 2 3] of 6; adding hidden-conditioned scores promotes candidate 2 to
