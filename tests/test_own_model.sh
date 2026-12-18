@@ -39,7 +39,7 @@ echo "=== 1. build the writer and the runner (through the ONE build lane) ==="
 # The lane holds the source list; this test used to hold a second copy of it, which is how the runner built
 # here could differ from the runner built by tools/build_gen_linux.sh. One owner, or the gate measures a
 # different binary than the one that ships.
-gcc -O2 -std=c11 tools/make_inkling_gguf.c -o "$TMP/mk_inkling" 2>/dev/null \
+gcc -O2 -std=c11 tools/archived/probes/make_inkling_gguf.c -o "$TMP/mk_inkling" 2>/dev/null \
   && pass "writer builds" || fail "writer builds"
 OUT="$TMP/inkling_gen" LOGOUT="$TMP/in2_logits" bash tools/build_gen_linux.sh >"$TMP/build.log" 2>&1 \
   && pass "runner builds (lane)" || { fail "runner builds"; tail -5 "$TMP/build.log"; }
