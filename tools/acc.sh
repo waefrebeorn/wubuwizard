@@ -89,13 +89,13 @@ if [ "$top5_n" -gt 0 ]; then
   python3 -c "print('top5 hit: $top5_hits/$top5_n = %.1f%%' % (100.0*$top5_hits/$top5_n))"
 fi
 
-# Trunk margin per position: a strict reject is only a head error when the trunk itself is confident.
-rej=0; amb=0; seen=0
+# Per-position trunk margin and a clean acceptance on confident positions (margin >= 0.5 nat).
+# A strict reject on an ambiguous (coin-flip) position is not a head error: the trunk cannot decide it either.
+printf 'k  trunk  draft  strict  margin\n'
+conf_tot=0; conf_acc=0; amb_rej=0; seen=0
 while IFS=$'\t' read -r k trunk draft mark; do
-  [ "$mark" = "reject" ] || continue
-  rej=$((rej + 1))
-  [ -f "$W/logits$k.f32" ] || continue
-  m=$(python3 - "$W/logits$k.f32" <<'PY'
+  m=""
+  [ -f "$W/logits$k.f32" ] && m=$(python3 - "$W/logits$k.f32" <<'PY'
 import os, sys, struct
 lg = struct.unpack('<%df' % (os.path.getsize(sys.argv[1]) // 4), open(sys.argv[1], 'rb').read())
 o = sorted(range(len(lg)), key=lambda i: -lg[i])[:2]
@@ -104,6 +104,12 @@ PY
 )
   [ -n "$m" ] || continue
   seen=$((seen + 1))
-  awk -v m="$m" 'BEGIN{exit !(m < 1.0)}' && amb=$((amb + 1))
+  if awk -v m="$m" 'BEGIN{exit !(m >= 0.5)}'; then
+    conf_tot=$((conf_tot + 1))
+    [ "$mark" = "ACCEPT" ] && conf_acc=$((conf_acc + 1))
+  else
+    [ "$mark" = "reject" ] && amb_rej=$((amb_rej + 1))
+  fi
+  printf '%2s  %6s  %6s  %-6s  %s\n' "$k" "$trunk" "$draft" "$mark" "$m"
 done < "$W/results.tsv"
-[ "$seen" -gt 0 ] && python3 -c "print('rejects: $rej total, $amb with trunk margin<1 nat (ambiguous positions; margin known for $seen of $tot)')"
+[ "$seen" -gt 0 ] && python3 -c "print('confident (margin>=0.5): $conf_tot positions, $conf_acc accept -> clean acceptance %.1f%%; ambiguous rejects: $amb_rej; margins known for $seen of $tot' % (100.0*$conf_acc/$conf_tot))"
