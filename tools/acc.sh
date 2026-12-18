@@ -39,10 +39,13 @@ for k in $(seq 1 "$N"); do
   if [ -f "$trunkf" ]; then
     trunk=$(cat "$trunkf")
   else
-    trunk=$(IN2_IDS="$W/ids.bin" IN2_DUMP_H="$W/p$k" \
+    # Run the trunk with $W as cwd so its full-logits dump lands there; the margin (top1-top2 of the trunk's
+    # own logits) is what separates a real draft error from a coin-flip position the trunk cannot decide.
+    trunk=$( cd "$W" && IN2_IDS="$W/ids.bin" IN2_DUMP_H="$W/p$k" \
             timeout 900 "$B/q4_model" "$S1" "$REF" 1000 40 "$ids" "$S2" 2>/dev/null \
-            | grep -oE 'our argmax [0-9]+' | tail -1 | awk '{print $3}')
+            | grep -oE 'our argmax [0-9]+' | tail -1 | awk '{print $3}' )
     [ -n "$trunk" ] && printf '%s\n' "$trunk" > "$trunkf"
+    cp "$W/$(basename "$S2").logits.f32" "$W/logits$k.f32" 2>/dev/null || true
   fi
   # A non-answer is NOT a rejection. The trunk run grows with prefix length and hits the inner timeout at the eighth
   # position, which was being printed as "produced no argmax" and then silently dropped from the rate -- so the sweep's
@@ -85,3 +88,22 @@ done < "$W/results.tsv"
 if [ "$top5_n" -gt 0 ]; then
   python3 -c "print('top5 hit: $top5_hits/$top5_n = %.1f%%' % (100.0*$top5_hits/$top5_n))"
 fi
+
+# Trunk margin per position: a strict reject is only a head error when the trunk itself is confident.
+rej=0; amb=0; seen=0
+while IFS=$'\t' read -r k trunk draft mark; do
+  [ "$mark" = "reject" ] || continue
+  rej=$((rej + 1))
+  [ -f "$W/logits$k.f32" ] || continue
+  m=$(python3 - "$W/logits$k.f32" <<'PY'
+import os, sys, struct
+lg = struct.unpack('<%df' % (os.path.getsize(sys.argv[1]) // 4), open(sys.argv[1], 'rb').read())
+o = sorted(range(len(lg)), key=lambda i: -lg[i])[:2]
+print("%.3f" % (lg[o[0]] - lg[o[1]]))
+PY
+)
+  [ -n "$m" ] || continue
+  seen=$((seen + 1))
+  awk -v m="$m" 'BEGIN{exit !(m < 1.0)}' && amb=$((amb + 1))
+done < "$W/results.tsv"
+[ "$seen" -gt 0 ] && python3 -c "print('rejects: $rej total, $amb with trunk margin<1 nat (ambiguous positions; margin known for $seen of $tot)')"
