@@ -1210,6 +1210,10 @@ test_eg128_expf: tools/tests/test_eg128_expf.c
 test_eg131_sha256: tools/tests/test_eg131_sha256.c src/wubu_sha256.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# EG-132: DRY suffix-continuation penalty (arXiv:2608.22761 Eq. 1 / App. A).
+test_eg132_dry: tools/tests/test_eg132_dry.c src/wubu_dry.c src/wubu_sampler_chain.c
+	$(CC) $(CFLAGS_NOAVX) -o $@ $^ $(LDFLAGS)
+
 # EG-45a: low-rank key approximation.
 test_eg45_lowrank: tools/tests/test_eg45_lowrank.c src/wubu_lowrank_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
@@ -1539,7 +1543,7 @@ test_eg109_fp8_shift: tools/tests/test_eg109_fp8_shift.c src/wubu_fp8_shift.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-12: composable sampler chain.
-test_eg12_sampler: tools/tests/test_eg12_sampler.c src/wubu_sampler_chain.c
+test_eg12_sampler: tools/tests/test_eg12_sampler.c src/wubu_sampler_chain.c src/wubu_dry.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-11: grammar automaton with batched masks and jump-forward.

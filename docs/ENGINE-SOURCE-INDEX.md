@@ -185,3 +185,18 @@ Highest-yield exact reads, in order. Each has a matching row in the gap register
 8. EAGLE-3 §3 — direct token prediction and tri-layer fusion → compare `src/wubu_eagle.c`.
 9. NVIDIA Skip Softmax blog — calibrated block pruning → compare `src/wubu_attn_gate.c`.
 10. Ollama VRAM prediction — 80% rule and OOM context shrink → compare `src/wubu_resource.c`.
+
+## DRY (EG-132, 2026-12-18)
+
+Weidmann, Roush, Goldfeder, Basu, Shwartz-Ziv, "Don't Repeat Yourself: Stopping
+Verbatim Loops at Sampling Time", arXiv:2608.22761 (Eq. 1, Appendix A). The
+paper defines n_t(v) as the longest context suffix matching an earlier span
+followed by v, halting at a mismatch, the context boundary, or a sequence
+breaker, and the penalty λβ^(n−L).
+
+Local: `src/wubu_dry.c/.h` (raw n_t(v), penalty, breakers, fail-closed args),
+`WUBU_SAMPLE_DRY` in `src/wubu_sampler_chain.c` (L/K/β via
+`wubu_sampler_chain_set_dry`), gated by `test_eg132_dry` (205 checks, 30/30
+differential stress against a literal transcription of Appendix A). No upstream
+code was read or vendored; the definition came from the paper's formal appendix.
+EG-12 remains green with the new stage in the chain.

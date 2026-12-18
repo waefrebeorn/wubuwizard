@@ -899,7 +899,7 @@ a whole-process memory audit or a model-quality claim.
 
 | Item | Why deferred |
 |---|---|
-| Remaining sampler stages: top-n-sigma, XTC, DRY, mirostat, dynatemp, adaptive-p (after EG-12) | chain seam exists; add one stage per gate with a distribution invariant |
+| Remaining sampler stages: top-n-sigma, XTC, mirostat, dynatemp, adaptive-p (after EG-12; DRY landed as EG-132) | chain seam exists; add one stage per gate with a distribution invariant |
 | Gumiho asymmetric heads + Full Tree Attention (front-e E8) | variant of EG-60/EG-21 family; pick after those gates |
 | NanoFlow nano-batching (front-f §5) | operation-granularity split; needs EG-09/EG-32 first |
 | Hyperflare prepared-graph runtime, caller-owned memory plan, Selene prefix-checkpoint pool (front-f §2) | design reference; hardware class differs from T1 |
@@ -1455,6 +1455,14 @@ recorded: four grid entries per 32-element group, and the IQ2 family's
 
 | EG-116 | Fused IQ4_XS x Q8_K dot (AVX2 + scalar) | type had no vec_dot; 4.8 ms per matvec | ggml `ggml_vec_dot_iq4_xs_q8_K` | `test_eg116_iq4xs` | S | **DONE and wired**. |
 | EG-117 | Fused IQ2_XS x Q8_K dot | type had no vec_dot; 7.2 ms per matvec | ggml `block_iq2_xs` + `iq2xs_grid`/`ksigns_iq2xs` | `test_eg117_iq2xs` | S | **DONE and wired**. |
+
+## Wave 8 — sampler stage DRY (2026-12-18)
+
+| EG-132 | DRY suffix-continuation logit penalty with sequence breakers, as a sampler stage | EG-12 gates six stages but has no context-aware n-gram penalty; token-level repetition penalties hit formatting tokens and cannot see a repeated suffix | Weidmann et al., "Don't Repeat Yourself: Stopping Verbatim Loops at Sampling Time", arXiv:2608.22761, Eq. (1) and Appendix A (2026) | `test_eg132_dry` | S | **DONE** — `src/wubu_dry.c/.h` plus `WUBU_SAMPLE_DRY` in `src/wubu_sampler_chain.c` (L/K/β via `wubu_sampler_chain_set_dry`); evidence below. |
+
+**EG-132 evidence (2026-12-18):** `mingw32-make -f Makefile.win CC=x86_64-w64-mingw32-gcc test_eg132_dry` builds a PE32+ executable (19 sections) and `wine ./test_eg132_dry.exe` prints `checks=205 failures=0`, `test_eg132_dry: PASS`, exit 0; the same target builds and passes natively (`make test_eg132_dry`). Measured: fixture1 n(30)=5 → penalty 1.400000 (λβ^(5−4), λ=0.8, β=1.75); fixture2 n(9)=8 → 7.503125; K=4 caps n(9) to 4 → 0.800000; L=5 → 0.800000, L=6 → 0.000000. Breaker 63 inside the matched suffix halts the match at n(20)=2 (penalty 0) where the same context without breakers gives n(20)=5 (1.400000); a breaker candidate keeps n=5 but penalty 0. Novel token 60 and all non-extending tokens are bit-identical after `apply`; λ=0 leaves logits bit-identical while still reporting n(30)=5. 19/19 invalid-argument cases (including NaN/Inf via bit-pattern checks under `-ffast-math`) return -1. 30/30 randomized contexts match an independent literal transcription of Appendix A on every match length and penalty (3 penalized token-updates). Chain integration: DRY after temperature moves token 30 by exactly 0.875000 and leaves a novel token and the mask untouched; DRY before temperature moves it by 1.093750 (= penalty/0.8, order observable); a λ=5 penalty changes the greedy pick away from the loop token; n_prev=0 is a no-op. EG-12 still passes natively and cross-built; its Windows source path was stale at `tools/test_eg12_sampler.c`, corrected to `tools/tests/…`, and `src/wubu_dry.c` was added to its explicit source list because the chain now references the DRY module.
+
+What the gate does not claim: the paper's 47% SER@4 reduction and lexical-diversity gains are the authors' measurements, not local ones. There is no model, no acceptance-rate result and no wall-clock speedup here. DRY is one stage; top-n-sigma, XTC, mirostat, dynatemp and adaptive-p remain for their own single-stage gates (the register's watchlist says one stage per gate).
 
 Wiring status: every row above is a *contract* gate. `docs/ENGINE-WIRING-AUDIT.md`
 (2026-11-23) measures that 117 of 123 gate modules have zero engine call sites and only

@@ -3,6 +3,8 @@
  */
 #include "wubu_sampler_chain.h"
 
+#include "wubu_dry.h"
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,8 @@ typedef struct { wubu_sampler_stage_t stage; double param; } chain_stage_t;
 struct wubu_sampler_chain {
     chain_stage_t *stages;
     int n, cap;
+    int dry_allowed, dry_max;
+    double dry_base;
 };
 
 wubu_sampler_chain_t *wubu_sampler_chain_create(int max_stages) {
@@ -23,6 +27,9 @@ wubu_sampler_chain_t *wubu_sampler_chain_create(int max_stages) {
                                         sizeof(*c->stages));
     if (!c->stages) { free(c); return NULL; }
     c->cap = max_stages;
+    c->dry_allowed = 2;
+    c->dry_max = 8;
+    c->dry_base = 1.75;
     return c;
 }
 
@@ -36,6 +43,23 @@ int wubu_sampler_chain_stage_count(const wubu_sampler_chain_t *c) {
     return c ? c->n : -1;
 }
 
+int wubu_sampler_chain_set_dry(wubu_sampler_chain_t *c,
+                               int allowed_length, int max_ngram, double base) {
+    wubu_dry_params_t dp;
+    if (!c) return -1;
+    dp.multiplier = 0.0;          /* not used by the validator */
+    dp.base = base;
+    dp.allowed_length = allowed_length;
+    dp.max_ngram = max_ngram;
+    dp.breakers = NULL;
+    dp.n_breakers = 0;
+    if (!wubu_dry_params_valid(&dp)) return -1;
+    c->dry_allowed = allowed_length;
+    c->dry_max = max_ngram;
+    c->dry_base = base;
+    return 0;
+}
+
 int wubu_sampler_chain_add(wubu_sampler_chain_t *c,
                             wubu_sampler_stage_t stage, double param) {
     if (!c || c->n >= c->cap || param <= 0.0) return -1;
@@ -45,7 +69,8 @@ int wubu_sampler_chain_add(wubu_sampler_chain_t *c,
         case WUBU_SAMPLE_TOP_K:
         case WUBU_SAMPLE_TOP_P:
         case WUBU_SAMPLE_MIN_P:
-        case WUBU_SAMPLE_TYPICAL_P: break;
+        case WUBU_SAMPLE_TYPICAL_P:
+        case WUBU_SAMPLE_DRY: break;
         default: return -1;
     }
     c->stages[c->n].stage = stage;
@@ -139,6 +164,20 @@ int wubu_sampler_chain_apply(const wubu_sampler_chain_t *c,
                 if (!mask_out[i]) continue;
                 double p = exp((double)logits[i] - m) / sum;
                 if (-log(p) > entropy + st.param) mask_out[i] = 0;
+            }
+        } else if (st.stage == WUBU_SAMPLE_DRY) {
+            if (n_prev > 0 && prev_tokens) {
+                wubu_dry_params_t dp;
+                dp.multiplier = st.param;
+                dp.base = c->dry_base;
+                dp.allowed_length = c->dry_allowed;
+                dp.max_ngram = c->dry_max;
+                dp.breakers = NULL;
+                dp.n_breakers = 0;
+                if (wubu_dry_apply(&dp, prev_tokens, n_prev, logits, n) != 0) {
+                    free(order);
+                    return -1;
+                }
             }
         }
     }

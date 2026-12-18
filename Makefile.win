@@ -704,6 +704,10 @@ test_eg128_expf: tools/test_eg128_expf.c
 test_eg131_sha256: tools/tests/test_eg131_sha256.c src/wubu_sha256.c
 	$(CC) $(CFLAGS) -o $@ tools/tests/test_eg131_sha256.c src/wubu_sha256.c -static -lm
 
+# EG-132: DRY suffix-continuation penalty (arXiv:2608.22761 Eq. 1 / App. A).
+test_eg132_dry: tools/tests/test_eg132_dry.c src/wubu_dry.c src/wubu_sampler_chain.c
+	$(CC) $(CFLAGS_NOAVX) -o $@ tools/tests/test_eg132_dry.c src/wubu_dry.c src/wubu_sampler_chain.c -lws2_32 -ladvapi32 -lkernel32 -luser32 -fopenmp -lm -static
+
 # EG-126: device attention over a populated KV cache at the model's real dimensions.
 test_eg126_attn_dev: tools/test_eg126_attn_dev.c
 	$(CC) $(CFLAGS) -o $@ tools/test_eg126_attn_dev.c -static
@@ -757,7 +761,7 @@ test_eg110_residency: tools/test_eg110_residency.c src/wubu_residency.c
 	$(CC) $(CFLAGS) -o $@ $^ -lws2_32 -ladvapi32 -lkernel32 -luser32 -fopenmp -lm -static
 
 # EG-12: composable sampler chain.
-test_eg12_sampler: tools/test_eg12_sampler.c src/wubu_sampler_chain.c
+test_eg12_sampler: tools/tests/test_eg12_sampler.c src/wubu_sampler_chain.c src/wubu_dry.c
 	$(CC) $(CFLAGS) -o $@ $^ -lws2_32 -ladvapi32 -lkernel32 -luser32 -fopenmp -lm -static
 
 # EG-11: grammar automaton with batched masks and jump-forward.

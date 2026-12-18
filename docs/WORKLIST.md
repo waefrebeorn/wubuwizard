@@ -59,6 +59,7 @@ the Windows T1 host with `mingw32-make -f Makefile.win <gate>`.
 | Pre-tokenizer registry + minimal NFC | llama.cpp llama-vocab | `make test_eg13_pretok` | 5 families, default=2 vs llama3=4 pieces, qwen2=2/llama3=1/deepseek=3 on digits, NFC e+U+0301→C3 A9, unknown family refused; exit 0 |
 | Iteration-level continuous batching | vLLM / ORCA lineage | `make test_contbatch` | 8 requests, 35 tokens in 7 steps vs 35 serial = **5.00x**; overlap prefill/decode consumes all 104 tokens in 200 iterations with zero starvation |
 | Cross-request prefix KV reuse | SGLang RadixAttention lineage | `make test_prefix_reuse` | 512-token prefix: first miss, second full 512 hit, different prefix misses, partial 256/512 hit; hits=1 misses=2, hashes distinct |
+| DRY suffix-continuation penalty with sequence breakers (one sampler stage; XTC/top-n-sigma remain) | Weidmann et al., arXiv:2608.22761 Eq. 1/App. A | `make test_eg132_dry` | n=5 → λβ¹=1.400000, n=8 → 7.503125, K=4 caps to 0.800000, L=5/6 boundary; breaker 63 halts n=5→2 (pen 0) vs 1.400000 without; 30/30 differential stress vs an independent Appendix A transcription; 205 checks, 0 failures; PE32+ build runs green under wine; EG-12 still PASS |
 
 Both gates are linked against the owning modules directly, so they cannot pass on a
 stubbed or unlinked build. `test_contbatch` depends on `wubu_scheduler`,
