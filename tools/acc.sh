@@ -95,6 +95,8 @@ fi
 # Top-5 diagnostic: re-draft each cached position from its stored input (the draft is deterministic) and check whether
 # the trunk's token is in the draft's top five. A near-miss -- true token ranked 2nd/3rd -- is not a broken head;
 # this separates "close" from "wrong" instead of letting a strict-argmax reject hide the head's quality.
+# (No set-equality metric: the MTP head's tail legitimately differs from the trunk's, so exact top-five set match
+# is 0 even for clean accepts and would read as a total failure.)
 top5_hits=0; top5_n=0
 while IFS=$'\t' read -r k trunk draft mark; do
   [ -f "$W/cur$k.D.f32" ] || continue
