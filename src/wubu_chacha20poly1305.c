@@ -515,6 +515,7 @@ struct wubu_chacha20poly1305_ctx {
     size_t ks_pos;
     uint8_t ct_block[WUBU_CHACHA20_BLOCK_SZ];
     size_t ct_len;
+    size_t ct_out_off;   /* output offset of full blocks written to ct (streaming contract) */
     uint8_t mac_buf[16];
     size_t mac_len;
     uint64_t total_aad_len;   /* cumulative AAD bytes, for the RFC length block */
@@ -598,7 +599,8 @@ int wubu_chacha20poly1305_update_ct(wubu_chacha20poly1305_ctx *ctx,
         i += take;
 
         if (ctx->ct_len == sizeof ctx->ct_block) {
-            memcpy(ct, ctx->ct_block, sizeof ctx->ct_block);
+            memcpy(ct + ctx->ct_out_off, ctx->ct_block, sizeof ctx->ct_block);
+            ctx->ct_out_off += sizeof ctx->ct_block;
             ctx->ct_len = 0;
         }
     }
