@@ -31,9 +31,17 @@ for k in $(seq 1 "$N"); do
     continue
   fi
   ids=$(python3 -c "import struct,sys;d=open('$W/ids.bin','rb').read();print(len(d)//4)")
-  trunk=$(IN2_IDS="$W/ids.bin" IN2_DUMP_H="$W/p$k" \
-          timeout 900 "$B/q4_model" "$S1" "$REF" 1000 40 "$ids" "$S2" 2>/dev/null \
-          | grep -oE 'our argmax [0-9]+' | tail -1 | awk '{print $3}')
+  # Checkpoint the trunk's argmax: the trunk is the slow half (it grows with the prefix) and the window can kill the
+  # run right after it. Without this, a kill mid-position redoes a ~5 min trunk for nothing.
+  trunkf="$W/trunk$k"
+  if [ -f "$trunkf" ]; then
+    trunk=$(cat "$trunkf")
+  else
+    trunk=$(IN2_IDS="$W/ids.bin" IN2_DUMP_H="$W/p$k" \
+            timeout 900 "$B/q4_model" "$S1" "$REF" 1000 40 "$ids" "$S2" 2>/dev/null \
+            | grep -oE 'our argmax [0-9]+' | tail -1 | awk '{print $3}')
+    [ -n "$trunk" ] && printf '%s\n' "$trunk" > "$trunkf"
+  fi
   # A non-answer is NOT a rejection. The trunk run grows with prefix length and hits the inner timeout at the eighth
   # position, which was being printed as "produced no argmax" and then silently dropped from the rate -- so the sweep's
   # last row looked like a reject to a reader and like nothing at all to the arithmetic. Say TIMEOUT and stop counting.
@@ -47,6 +55,7 @@ for k in $(seq 1 "$N"); do
   if [ "$trunk" = "$draft" ]; then mark=ACCEPT; else mark=reject; fi
   printf '%s\t%s\t%s\t%s\n' "$k" "$trunk" "$draft" "$mark" >> "$W/results.tsv"
   printf 'k=%2d trunk=%7s draft=%7s %s\n' "$k" "$trunk" "$draft" "$mark"
+  rm -f "$trunkf"
   python3 - "$W/ids.bin" "$trunk" <<'PY'
 import sys, struct
 p, t = sys.argv[1], int(sys.argv[2])
