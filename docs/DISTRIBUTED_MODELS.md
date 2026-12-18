@@ -16,7 +16,7 @@ tested, what is next.
 | mux-address | multistream-select | **built** — `src/wubu_multistream.c`, `make test_multistream` |
 | stream-mux | yamux framing | **built** — `src/wubu_yamux.c`, `make test_yamux` |
 | crypto | noise handshake | next |
-| permanence | Pirate Face / swarm retention | next |
+| permanence | Pirate Face / swarm retention | **built** — `include/wubu_permanence.h` / `src/wubu_permanence.c`, `make test_eg133_permanence` (EG-133) |
 | compute | DePIN: Akash, io.net, Gensyn, Bittensor | next |
 | inference | OpenAI-compatible API | next |
 
