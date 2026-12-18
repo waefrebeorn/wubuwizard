@@ -50,7 +50,7 @@ SRCS=(
   src/wubu_vk_lane_arena.c src/wubu_vk_lane_ctx.c src/wubu_vk_lane_pack.c src/wubu_vk_lane_group.c
   src/wubu_vk_lane_matvec.c src/wubu_vk_lane_ops.c src/wubu_vk_lane_graph.c src/wubu_vk_lane_smallops.c
   src/wubu_vk_lane_rec.c  src/wubu_vk_lane_chain.c
-  src/wubu_vk_lane_wait.c src/wubu_vk_lane_ctx_sets.c src/wubu_vk_lane_wait_mtx.c src/wubu_vk_lane_wait_time.c src/wubu_vk_lane_wait_tag.c src/wubu_vk_lane_arena_evict.c
+  src/wubu_vk_lane_wait.c
   tools/inkling_gen_io.c            # wall_now + the io helpers tools/inkling_gen.c calls (Makefile rule carries it)
   legacy/inkling2-cpu/wubu_inkling2_kv_snap.c
   legacy/inkling2-cpu/wubu_inkling2_mem.c     # allocator contract: bump arena + A/B switch

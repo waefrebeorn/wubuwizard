@@ -526,6 +526,14 @@ int wubu_vk_graph_rec_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
 }
 
 /* ---- GPU loop message gate (overhaul slice 5): in2_message_gate in one dispatch. */
+/* One banked resident matrix triple: exact-size (down,forget,msgp) key. The engine cycles all
+ * 48 layer visits per token, so the matrices stay resident instead of re-uploading per call. */
+typedef struct {
+    const float *dk, *fk, *gk; int d, rank; uint32_t fpk;
+    VkBuffer db, fb, gb; VkDeviceMemory dbm, fbm, gbm; float *dp, *fp, *gp_;
+    VkDescriptorSet ds;
+} wubu_vk_msggate_bank;
+
 static struct {
     VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
     VkPipelineLayout pl; VkPipeline pipe;
@@ -534,9 +542,7 @@ static struct {
     int ready, failed;
     /* Banked resident matrices: one exact-size triple per (down,forget,msgp) key -- the engine cycles all
      * 48 layer visits per token, so per-call re-upload (~4.7MB) was the msggate tax. Spill = legacy buffers. */
-    struct { const float *dk, *fk, *gk; int d, rank; uint32_t fpk;
-             VkBuffer db, fb, gb; VkDeviceMemory dbm, fbm, gbm; float *dp, *fp, *gp_;
-             VkDescriptorSet ds; } banks[48];
+    wubu_vk_msggate_bank banks[48];
     int nbank;
 } MG;
 int mg_ready(void)
@@ -575,11 +581,11 @@ int wubu_vk_msggate_inner(const float *h, const float *message, const float *dow
     uint32_t fp_; { uint32_t a,b,c,e; memcpy(&a, down, 4); memcpy(&b, down + ndn - 1, 4); memcpy(&c, forget, 4); memcpy(&e, msgp + nfr - 1, 4); fp_ = a*31u + b*17u + c*101u + e*13u; }
     VkDescriptorSet use_ds = MG.ds;
     int bslot = -1;
-    for (int i = 0; i < MG.nbank; ++i) { const typeof(MG.banks[0]) *B = &MG.banks[i];
+    for (int i = 0; i < MG.nbank; ++i) { wubu_vk_msggate_bank *B = &MG.banks[i];
         if (B->dk == down && B->fk == forget && B->gk == msgp && B->d == d && B->rank == rank && B->fpk == fp_) { bslot = i; break; } }
     if (bslot < 0 && MG.nbank < 48) {
         const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        typeof(MG.banks[0]) *B = &MG.banks[MG.nbank];
+        wubu_vk_msggate_bank *B = &MG.banks[MG.nbank];
         memset(B, 0, sizeof *B);
         if (buf_make((VkDeviceSize) ndn * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &B->db, &B->dbm, (void **) &B->dp) &&
             buf_make((VkDeviceSize) nfr * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &B->fb, &B->fbm, (void **) &B->fp) &&
