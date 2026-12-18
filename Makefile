@@ -1214,6 +1214,11 @@ test_eg131_sha256: tools/tests/test_eg131_sha256.c src/wubu_sha256.c
 test_eg133_permanence: tools/tests/test_eg133_permanence.c src/wubu_permanence.c src/wubu_sha256.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# EG-134: X25519 (RFC 7748) slerm gate - correct Montgomery ladder, RFC 7748 6.1 vector 1.
+test_eg134_x25519: ../runtime/wubu_x25519_test.c ../runtime/wubu_x25519.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+	./$@
+
 # EG-132: DRY suffix-continuation penalty (arXiv:2608.22761 Eq. 1 / App. A).
 test_eg132_dry: tools/tests/test_eg132_dry.c src/wubu_dry.c src/wubu_sampler_chain.c
 	$(CC) $(CFLAGS_NOAVX) -o $@ $^ $(LDFLAGS)
