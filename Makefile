@@ -1206,6 +1206,10 @@ test_eg127_q8k: tools/tests/test_eg127_q8k.c
 test_eg128_expf: tools/tests/test_eg128_expf.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# EG-131: SHA-256 (FIPS 180-4) known-answer vectors and streaming equality.
+test_eg131_sha256: tools/tests/test_eg131_sha256.c src/wubu_sha256.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
 # EG-45a: low-rank key approximation.
 test_eg45_lowrank: tools/tests/test_eg45_lowrank.c src/wubu_lowrank_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)

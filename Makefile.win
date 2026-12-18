@@ -700,6 +700,10 @@ test_eg127_q8k: tools/test_eg127_q8k.c src/quant/quantized_dot_generic.c src/wub
 test_eg128_expf: tools/test_eg128_expf.c
 	$(CC) $(CFLAGS) -o $@ tools/test_eg128_expf.c -static
 
+# EG-131: SHA-256 (FIPS 180-4) known-answer vectors and streaming equality.
+test_eg131_sha256: tools/tests/test_eg131_sha256.c src/wubu_sha256.c
+	$(CC) $(CFLAGS) -o $@ tools/tests/test_eg131_sha256.c src/wubu_sha256.c -static -lm
+
 # EG-126: device attention over a populated KV cache at the model's real dimensions.
 test_eg126_attn_dev: tools/test_eg126_attn_dev.c
 	$(CC) $(CFLAGS) -o $@ tools/test_eg126_attn_dev.c -static
