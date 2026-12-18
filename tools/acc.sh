@@ -14,15 +14,22 @@ S2=/home/wubu/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf
 REF=/home/wubu/opt/project-maya/ref
 N=${1:-6}
 W=${2:-/tmp/acc}
-rm -rf "$W"; mkdir -p "$W"
-
-python3 - "$W/ids.bin" <<'PY'
+if [ "${ACC_KEEP:-0}" = "1" ] && [ -f "$W/results.tsv" ]; then
+  mkdir -p "$W"
+else
+  rm -rf "$W"; mkdir -p "$W"; : > "$W/results.tsv"
+fi
+[ -s "$W/ids.bin" ] || python3 - "$W/ids.bin" <<'PY'
 import sys, struct
 open(sys.argv[1], 'wb').write(struct.pack('<i', 1000))
 PY
 
-acc=0; timed_out=0; tot=0
+timed_out=0
 for k in $(seq 1 "$N"); do
+  if cut -f1 "$W/results.tsv" | grep -qx "$k"; then
+    printf 'k=%2d already done, skipping\n' "$k"
+    continue
+  fi
   ids=$(python3 -c "import struct,sys;d=open('$W/ids.bin','rb').read();print(len(d)//4)")
   trunk=$(IN2_IDS="$W/ids.bin" IN2_DUMP_H="$W/p$k" \
           timeout 900 "$B/q4_model" "$S1" "$REF" 1000 40 "$ids" "$S2" 2>/dev/null \
@@ -37,8 +44,8 @@ for k in $(seq 1 "$N"); do
   draft=$(IN2_Q4_MTP_HEAD=1 IN2_Q4_IN="$W/cur$k.D.f32" timeout 280 "$B/q4_layer_run" "$S1" 40 2>/dev/null \
           | grep -oE 'argmax=[0-9]+' | tail -1 | cut -d= -f2)
   [ -z "$draft" ] && { echo "k=$k draft TIMEOUT (no argmax, not a reject) -- excluded from the rate"; timed_out=1; break; }
-  tot=$(( tot + 1 ))
-  if [ "$trunk" = "$draft" ]; then acc=$(( acc + 1 )); mark=ACCEPT; else mark=reject; fi
+  if [ "$trunk" = "$draft" ]; then mark=ACCEPT; else mark=reject; fi
+  printf '%s\t%s\t%s\t%s\n' "$k" "$trunk" "$draft" "$mark" >> "$W/results.tsv"
   printf 'k=%2d trunk=%7s draft=%7s %s\n' "$k" "$trunk" "$draft" "$mark"
   python3 - "$W/ids.bin" "$trunk" <<'PY'
 import sys, struct
@@ -46,7 +53,9 @@ p, t = sys.argv[1], int(sys.argv[2])
 open(p, 'ab').write(struct.pack('<i', t))
 PY
 done
+tot=$(wc -l < "$W/results.tsv")
 if [ "$tot" -gt 0 ]; then
+  acc=$(awk -F'\t' '$4=="ACCEPT"' "$W/results.tsv" | wc -l)
   sufx=""; [ "${timed_out:-0}" = "1" ] && sufx=" [sweep stopped early on a timeout: positions beyond the break were NOT tested]"
   python3 -c "print('acceptance: $acc/$tot = %.1f%% (variant D, n=$tot positions)$sufx' % (100.0*$acc/$tot))"
 fi
