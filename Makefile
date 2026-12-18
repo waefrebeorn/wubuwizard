@@ -1214,6 +1214,10 @@ test_eg131_sha256: tools/tests/test_eg131_sha256.c src/wubu_sha256.c
 test_eg133_permanence: tools/tests/test_eg133_permanence.c src/wubu_permanence.c src/wubu_sha256.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# EG-NN gates are opt-in: not wired into the default test tier (matching
+# test_eg01..eg133). Run via `make -C src/brain test_egNN`. Linux gate =
+# native build+run; mingw target = Makefile.win $(CC) build+run (real Windows
+# ABI verified under wine). RFC 7748 6.1 vector 1 gate.
 # EG-134: X25519 (RFC 7748) slerm gate - correct Montgomery ladder, RFC 7748 6.1 vector 1.
 test_eg134_x25519: ../runtime/wubu_x25519_test.c ../runtime/wubu_x25519.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
