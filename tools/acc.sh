@@ -33,7 +33,7 @@ for k in $(seq 1 "$N"); do
   [ -z "$trunk" ] && { echo "k=$k trunk TIMEOUT (no argmax, not a reject) -- excluded from the rate"; timed_out=1; break; }
   tok=$(( k - 1 ))
   lastid=$(python3 -c "import struct;d=open('$W/ids.bin','rb').read();print(struct.unpack('<i',d[-4:])[0])")
-  /tmp/mtp_input "$S1" "$W/p$k" "$lastid" "$W/cur$k" >/dev/null 2>&1
+  /tmp/mtp_input "$S1" "$W/p$k.streams.f32" "$lastid" "$W/cur$k" >/dev/null 2>&1
   draft=$(IN2_Q4_MTP_HEAD=1 IN2_Q4_IN="$W/cur$k.D.f32" timeout 280 "$B/q4_layer_run" "$S1" 40 2>/dev/null \
           | grep -oE 'argmax=[0-9]+' | tail -1 | cut -d= -f2)
   [ -z "$draft" ] && { echo "k=$k draft TIMEOUT (no argmax, not a reject) -- excluded from the rate"; timed_out=1; break; }
