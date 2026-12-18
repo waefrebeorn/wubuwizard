@@ -28,6 +28,24 @@ PY
 
 timed_out=0
 for k in $(seq 1 "$N"); do
+  # ACC_BACKFILL_K=k -- re-run just this position's trunk to recover its logits (for the margin table) without
+  # touching ids.bin or results.tsv; the prefix is the first k tokens and n_pos=k, exactly what the position used.
+  bk="${ACC_BACKFILL_K:-0}"
+  want=0
+  for kk in $bk; do [ "$kk" = "$k" ] && want=1; done
+  if [ "$want" = "1" ] && [ -f "$W/results.tsv" ] && cut -f1 "$W/results.tsv" | grep -qx "$k" && [ ! -f "$W/logits$k.f32" ]; then
+    python3 - "$W/ids.bin" "$k" "$W/ids$k.bin" <<'PY'
+import sys, struct
+d = open(sys.argv[1], 'rb').read(); k = int(sys.argv[2])
+toks = list(struct.unpack('<%di' % (len(d) // 4), d))[:k]
+open(sys.argv[3], 'wb').write(struct.pack('<%di' % len(toks), *toks))
+PY
+    t=$( cd "$W" && IN2_IDS="$W/ids$k.bin" IN2_DUMP_H="$W/p$k" timeout 900 "$B/q4_model" "$S1" "$REF" 1000 40 "$k" "$S2" 2>/dev/null \
+        | grep -oE 'our argmax [0-9]+' | tail -1 | awk '{print $3}' )
+    cp "$W/$(basename "$S2").logits.f32" "$W/logits$k.f32" 2>/dev/null || true
+    printf 'k=%2d backfilled logits (trunk %s)\n' "$k" "$t"
+    continue
+  fi
   if cut -f1 "$W/results.tsv" | grep -qx "$k"; then
     printf 'k=%2d already done, skipping\n' "$k"
     continue
