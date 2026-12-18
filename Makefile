@@ -1230,6 +1230,12 @@ test_eg135_crypto: tools/tests/test_eg135_crypto.c src/wubu_hkdf.c src/wubu_sha2
 	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ $^ $(LDFLAGS)
 	./$@
 
+# EG-136: secure channel (ephemeral X25519 + HKDF-SHA-256 + ChaCha20-Poly1305).
+# Reuses ../runtime/wubu_x25519.c and the tree's chacha/hkdf/sha256 primitives.
+test_eg136_secure_channel: tools/tests/test_eg136_secure_channel.c src/wubu_secure_channel.c src/wubu_chacha20poly1305.c src/wubu_hkdf.c src/wubu_sha256.c ../runtime/wubu_x25519.c
+	$(CC) $(CFLAGS) -Iinclude -Isrc -I../runtime -o $@ $^ $(LDFLAGS)
+	./$@
+
 # EG-132: DRY suffix-continuation penalty (arXiv:2608.22761 Eq. 1 / App. A).
 test_eg132_dry: tools/tests/test_eg132_dry.c src/wubu_dry.c src/wubu_sampler_chain.c
 	$(CC) $(CFLAGS_NOAVX) -o $@ $^ $(LDFLAGS)
