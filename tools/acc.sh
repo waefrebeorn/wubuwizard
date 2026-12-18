@@ -14,7 +14,9 @@ S2=/home/wubu/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf
 REF=/home/wubu/opt/project-maya/ref
 N=${1:-6}
 W=${2:-/tmp/acc}
-if [ "${ACC_KEEP:-0}" = "1" ] && [ -f "$W/results.tsv" ]; then
+# ACC_REPORT=1 -- just re-draft every cached position and print the rates (no trunk work, fast).
+[ "${ACC_REPORT:-0}" = "1" ] && N=0
+if { [ "${ACC_KEEP:-0}" = "1" ] || [ "${ACC_REPORT:-0}" = "1" ]; } && [ -f "$W/results.tsv" ]; then
   mkdir -p "$W"
 else
   rm -rf "$W"; mkdir -p "$W"; : > "$W/results.tsv"
@@ -67,4 +69,19 @@ if [ "$tot" -gt 0 ]; then
   acc=$(awk -F'\t' '$4=="ACCEPT"' "$W/results.tsv" | wc -l)
   sufx=""; [ "${timed_out:-0}" = "1" ] && sufx=" [sweep stopped early on a timeout: positions beyond the break were NOT tested]"
   python3 -c "print('acceptance: $acc/$tot = %.1f%% (variant D, n=$tot positions)$sufx' % (100.0*$acc/$tot))"
+fi
+
+# Top-5 diagnostic: re-draft each cached position from its stored input (the draft is deterministic) and check whether
+# the trunk's token is in the draft's top five. A near-miss -- true token ranked 2nd/3rd -- is not a broken head;
+# this separates "close" from "wrong" instead of letting a strict-argmax reject hide the head's quality.
+top5_hits=0; top5_n=0
+while IFS=$'\t' read -r k trunk draft mark; do
+  [ -f "$W/cur$k.D.f32" ] || continue
+  top5=$(IN2_Q4_MTP_HEAD=1 IN2_Q4_IN="$W/cur$k.D.f32" timeout 280 "$B/q4_layer_run" "$S1" 40 2>/dev/null \
+        | grep -oE 'MTP top5:.*' | head -1)
+  top5_n=$((top5_n + 1))
+  case " $top5 " in *" ${trunk}("*) top5_hits=$((top5_hits + 1)) ;; esac
+done < "$W/results.tsv"
+if [ "$top5_n" -gt 0 ]; then
+  python3 -c "print('top5 hit: $top5_hits/$top5_n = %.1f%%' % (100.0*$top5_hits/$top5_n))"
 fi
