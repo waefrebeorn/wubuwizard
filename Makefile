@@ -1210,6 +1210,10 @@ test_eg128_expf: tools/tests/test_eg128_expf.c
 test_eg131_sha256: tools/tests/test_eg131_sha256.c src/wubu_sha256.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# EG-133: permanence manifest hash chain (tamper-evident artifact binding).
+test_eg133_permanence: tools/tests/test_eg133_permanence.c src/wubu_permanence.c src/wubu_sha256.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
 # EG-132: DRY suffix-continuation penalty (arXiv:2608.22761 Eq. 1 / App. A).
 test_eg132_dry: tools/tests/test_eg132_dry.c src/wubu_dry.c src/wubu_sampler_chain.c
 	$(CC) $(CFLAGS_NOAVX) -o $@ $^ $(LDFLAGS)
