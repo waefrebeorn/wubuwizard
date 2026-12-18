@@ -1236,6 +1236,14 @@ test_eg136_secure_channel: tools/tests/test_eg136_secure_channel.c src/wubu_secu
 	$(CC) $(CFLAGS) -Iinclude -Isrc -I../runtime -o $@ $^ $(LDFLAGS)
 	./$@
 
+# EG-137: Noise IK handshake (SHA256/ChaChaPoly/25519) + transport, gated against
+# the official Noise_IK_25519_ChaChaPoly_SHA256 vector (noise-c); rejects a wrong
+# remote static, an impostor responder, and transport tamper/replay. Reuses the
+# tree's x25519/chacha/hkdf/sha256 primitives.
+test_eg137_noise_ik: tools/tests/test_eg137_noise_ik.c src/wubu_noise_ik.c src/wubu_chacha20poly1305.c src/wubu_hkdf.c src/wubu_sha256.c ../runtime/wubu_x25519.c
+	$(CC) $(CFLAGS) -Iinclude -Isrc -I../runtime -o $@ $^ $(LDFLAGS)
+	./$@
+
 # EG-132: DRY suffix-continuation penalty (arXiv:2608.22761 Eq. 1 / App. A).
 test_eg132_dry: tools/tests/test_eg132_dry.c src/wubu_dry.c src/wubu_sampler_chain.c
 	$(CC) $(CFLAGS_NOAVX) -o $@ $^ $(LDFLAGS)
