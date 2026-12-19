@@ -58,10 +58,27 @@ int main(int argc, char **argv)
      * predicted from, so report all of them -- a single position says "diverges", the profile says where. */
     float *all = calloc((size_t)n * (size_t)cfg.vocab_size, sizeof(float));
     if (!all) { fprintf(stderr, "oom\n"); return 1; }
-    for (int i = 0; i < n; ++i) {
-        rc = in2_forward_at(ctx, m, &cfg, &toks[i], 1, i, h, logits);
-        if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "forward rc=%d at %d\n", rc, i); return 1; }
-        memcpy(all + (size_t)i * (size_t)cfg.vocab_size, logits, (size_t)cfg.vocab_size * sizeof(float));
+    if (getenv("IN2_NO_KV")) {
+        /* Full-recompute path (no KV cache): the engine is driven per-token elsewhere, but a per-token
+         * recompute reads the prefix K/V out of bounds (kv_pos0==pos0). Batch the whole sequence in one
+         * pass so the layer rebuilds K/V in fp32 for every position and attention reads k[j-0] validly.
+         * The batched forward writes n*d_model hidden states, so its h buffer must be n*d_model -- the
+         * single-token h below is only d_model and overflows (ASAN heap-buffer-overflow in in2_rmsnorm). */
+        float *hb = calloc((size_t)n * (size_t)cfg.d_model, sizeof(float));
+        if (!hb) { fprintf(stderr, "oom hb\n"); return 1; }
+        /* Fill ALL positions' logits, not just pos n_tok-1: the engine writes one position unless
+         * in2_set_logits_all() points it at an n_tok*vocab buffer (tools/in2_logits.c batched recompute). */
+        in2_set_logits_all(all);
+        rc = in2_forward_at(ctx, m, &cfg, toks, n, 0, hb, all);
+        free(hb);
+        in2_set_logits_all(NULL);
+        if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "forward rc=%d (batched recompute)\n", rc); return 1; }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            rc = in2_forward_at(ctx, m, &cfg, &toks[i], 1, i, h, logits);
+            if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "forward rc=%d at %d\n", rc, i); return 1; }
+            memcpy(all + (size_t)i * (size_t)cfg.vocab_size, logits, (size_t)cfg.vocab_size * sizeof(float));
+        }
     }
 
     /* Full-vector dump for zero-tolerance parity work: top-k printing cannot be compared against an oracle, because
