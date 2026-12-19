@@ -23,6 +23,8 @@ typedef enum {
     WUBU_ARCH_NANBEIGE,   /* nanbeige: dense looped transformer (22 layers x num_loops), recognised, runner pending on strata-vk base */
     WUBU_ARCH_DEEPSEEK,
     WUBU_ARCH_MISTRAL,
+    WUBU_ARCH_MISTRAL5,   /* mistral5: Mistral 5 Nano Preview, 95B/7B-active MoE (512 experts top-10) with DeltaProduct
+     * mixers + sparse attention + 3 residual streams; recognised, layer composition pending */
     WUBU_ARCH_PHI,
     WUBU_ARCH_LFM2,
     WUBU_ARCH_COUNT
@@ -39,17 +41,6 @@ typedef enum {
     WUBU_FAMILY_HYBRID_SSM,
     WUBU_FAMILY_MOE
 } wubu_family_t;
-
-/* A registered architecture handler: metadata name -> kernel family. */
-typedef struct {
-    const char *gguf_arch;
-    wubu_arch_id_t id;
-    wubu_family_t family;
-    wubu_tensor_layout_t layout;
-    bool rope_neox;
-    bool rmsnorm;
-    bool sliding_window;
-} wubu_arch_entry_t;
 
 typedef enum {
     WUBU_RUNNER_UNKNOWN = 0,
@@ -81,9 +72,8 @@ typedef struct {
     bool supported;         /* a registered architecture handler exists */
 } wubu_arch_spec_t;
 
-const wubu_arch_entry_t *wubu_arch_registry(void);
-int wubu_arch_registry_count(void);
-const wubu_arch_entry_t *wubu_arch_lookup(const char *gguf_arch);
+#include "wubu_model_arch_registry.h"
+
 const char *wubu_arch_id_name(wubu_arch_id_t id);
 const char *wubu_family_name(wubu_family_t family);
 const char *wubu_layout_name(wubu_tensor_layout_t layout);
