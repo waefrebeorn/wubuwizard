@@ -1760,8 +1760,8 @@ moe_test: tools/moe_test.c src/moe/wubu_moe.c src/wubu_topk.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
 
 # Structural gate for the composed Qwen4 recurrent layer (identity, determinism, canaries).
-q4_layer_test: tools/q4_layer_test.c src/wubu_q4_ffn.c src/wubu_q4_attn.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/moe/wubu_moe.c src/wubu_topk.c
-	$(CC) $(CFLAGS) -Werror=implicit-function-declaration -Iinclude -o $@ $^ $(LDFLAGS) -lm
+q4_layer_test: tools/q4_layer_test.c src/wubu_q4_ffn.c src/wubu_q4_attn.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/moe/wubu_moe.c src/wubu_topk.c src/wubu_ops.c src/quant/quantized_matmul.c src/wubu_dims.c src/quant/gguf_byte.c src/quant/wubu_vecdot_iq.c src/quant/quantized_dot_generic.c src/wubu_dims_gpu_stub.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/wubu_act_quant.c src/quant/dequant_iq2_xxs.c src/quant/wubu_vecdot_q4_0.c src/quant/wubu_vecdot_iq4xs.c src/quant/wubu_vecdot_iq2xs.c src/quant/wubu_vecdot_iq2xs_kernels.c src/quant/wubu_vecdot_q3_k.c src/wubu_wall.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_iq_c11.c src/kv/wubu_kv_q8.c src/wubu_tqvec.c src/wubu_gguf_tokenizer.c src/wubu_tokenizer.c src/wubu_spawn.c src/quant/gguf_meta.c src/quant/gguf_tensor.c src/moe/wubu_moe_group.c src/quant/wubu_iq2_panel.c
+	$(CC) $(CFLAGS) -Werror=implicit-function-declaration -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm
 
 # Bind the published Qwen4-35B-A3B GGUF's blk.N tensors to the engine's layer geometry (no arithmetic).
 # Run ONE real Qwen4 recurrent layer on the published weights (dequantises blk.N, no oracle yet).
