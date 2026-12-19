@@ -959,7 +959,7 @@ test_wubu_wall: tools/tests/test_wubu_wall.c src/wubu_wall.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 	@./$@
 
-test_sd_ops_bin: tools/tests/test_sd_ops_q40.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o
+test_sd_ops_bin: tools/tests/test_sd_ops_q40.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o src/wubu_dry.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_sd_ops: test_sd_ops_bin
@@ -1700,8 +1700,8 @@ test_oracle_diff: oracle_diff_bin
 iq2_panel_gemm_probe_bin: tools/iq2_panel_gemm_probe.c src/quant/wubu_iq2_panel.c src/quant/dequant_iq2_xxs.c
 	$(CC) $(CFLAGS) -Iinclude -Isrc -Illama -o $@ $^ -lm
 
-test_iq2s_q8_bin: tools/tests/test_iq2s_q8.c $(CORE_OBJ)
-	$(CC) $(CFLAGS) -o $@ tools/tests/test_iq2s_q8.c $(CORE_OBJ) $(LDFLAGS)
+test_iq2s_q8_bin: tools/tests/test_iq2s_q8.c $(CORE_OBJ) src/wubu_dry.c
+	$(CC) $(CFLAGS) -o $@ tools/tests/test_iq2s_q8.c $(CORE_OBJ) src/wubu_dry.c $(LDFLAGS)
 
 .PHONY: test_iq2s_q8
 test_iq2s_q8: test_iq2s_q8_bin
@@ -1852,7 +1852,7 @@ test_nvfp4_f32: tools/tests/test_nvfp4_f32.c src/wubu_vk_lane.c src/wubu_vk_lane
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 test_attn_layer3: tools/test_attn_layer3.c tools/basalt_reader.c src/wubu_vk_lane.c src/wubu_vk_lane_wait.c src/wubu_vk_lane_arena.c src/wubu_vk_lane_ctx.c src/wubu_vk_lane_pack.c src/wubu_vk_lane_group.c src/wubu_vk_lane_matvec.c src/wubu_vk_lane_ops.c src/wubu_vk_lane_graph.c src/wubu_vk_lane_smallops.c src/wubu_vk_lane_rec.c src/wubu_vk_lane_chain.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan -lcrypto && ./$@
-test_vk_nvfp4_real: tools/test_vk_nvfp4_real.c tools/basalt_reader.c src/wubu_vk_lane.c src/wubu_vk_lane_wait.c src/wubu_vk_lane_arena.c src/wubu_vk_lane_ctx.c src/wubu_vk_lane_pack.c src/wubu_vk_lane_group.c src/wubu_vk_lane_matvec.c src/wubu_vk_lane_ops.c src/wubu_vk_lane_graph.c src/wubu_vk_lane_smallops.c src/wubu_vk_lane_rec.c src/wubu_vk_lane_chain.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_nvfp4_real: tools/test_vk_nvfp4_real.c tools/basalt_reader.c src/wubu_vk_lane.c src/wubu_vk_lane_wait.c src/wubu_vk_lane_arena.c src/wubu_vk_lane_ctx.c src/wubu_vk_lane_pack.c src/wubu_vk_lane_group.c src/wubu_vk_lane_matvec.c src/wubu_vk_lane_ops.c src/wubu_vk_lane_graph.c src/wubu_vk_lane_smallops.c src/wubu_vk_lane_rec.c src/wubu_vk_lane_chain.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c src/wubu_vk_lane_wait_time.c src/wubu_vk_lane_wait_mtx.c src/quant/gguf_byte.c src/wubu_vk_lane_ctx_sets.c src/wubu_vk_lane_arena_evict.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lcrypto -lvulkan && ./$@
 test_moe_real: tools/test_moe_real.c tools/basalt_reader.c src/wubu_vk_lane.c src/wubu_vk_lane_wait.c src/wubu_vk_lane_arena.c src/wubu_vk_lane_ctx.c src/wubu_vk_lane_pack.c src/wubu_vk_lane_group.c src/wubu_vk_lane_matvec.c src/wubu_vk_lane_ops.c src/wubu_vk_lane_graph.c src/wubu_vk_lane_smallops.c src/wubu_vk_lane_rec.c src/wubu_vk_lane_chain.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lcrypto -lvulkan && ./$@
