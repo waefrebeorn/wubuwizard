@@ -1,0 +1,14 @@
+name: Claude policy
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+  merge_group:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  git-outta-here-claude:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: sfumato-ai/git-outta-here-claude@v1
