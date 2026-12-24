@@ -366,8 +366,8 @@ void wubu_nested_ssm_forward_save(const float *x, int B, int T,
         memcpy(v_conv + s * VALUE_DIM, cv + 2 * KEY_DIM, VALUE_DIM * sizeof(float));
     }
 
-    wubu_l2_norm(B, T, SSM_K_HEADS, SSM_D_STATE, q_conv, 1e-12f, q_norm);
-    wubu_l2_norm(B, T, SSM_K_HEADS, SSM_D_STATE, k_conv, 1e-12f, k_norm);
+    wubu_l2_norm(B, T, SSM_K_HEADS, SSM_D_STATE, q_conv, g_ssm_l2_eps, q_norm);
+    wubu_l2_norm(B, T, SSM_K_HEADS, SSM_D_STATE, k_conv, g_ssm_l2_eps, k_norm);
 
     // ========== Step 9: K INDEPENDENT POINCARÉ RECURRENCES ==========
     int repeat_factor = SSM_V_HEADS / SSM_K_HEADS;
@@ -410,8 +410,8 @@ void wubu_nested_ssm_forward_save(const float *x, int B, int T,
 
             for (int vh = 0; vh < SSM_V_HEADS; vh++) {
                 int kh = vh / repeat_factor;
-                float bg = beta_s[kh];
-                float gg = nested_backward_safe_expf(gate_s[kh]);
+                float bg = beta_s[vh];
+                float gg = nested_backward_safe_expf(gate_s[vh]);
 
                 const float *q_vh = q_norm + (s * SSM_K_HEADS + kh) * SSM_D_STATE;
                 const float *k_vh = k_norm + (s * SSM_K_HEADS + kh) * SSM_D_STATE;
@@ -900,8 +900,8 @@ void wubu_nested_ssm_backward(
 
         for (int vh = 0; vh < SSM_V_HEADS; vh++) {
             int kh = vh / repeat_factor;
-            float bg = beta_s[kh];
-            float gg = nested_backward_safe_expf(gate_s[kh]);
+            float bg = beta_s[vh];
+            float gg = nested_backward_safe_expf(gate_s[vh]);
 
             const float *q_vh = save->q_norm + (s * SSM_K_HEADS + kh) * SSM_D_STATE;
             const float *k_vh = save->k_norm + (s * SSM_K_HEADS + kh) * SSM_D_STATE;
@@ -1390,7 +1390,9 @@ void wubu_nested_ssm_backward(
     if (d_beta_flat_out && d_gate_flat_out) {
         for (int s = 0; s < N; s++) {
             for (int vh = 0; vh < SSM_V_HEADS; vh++) {
-                int kh = vh / repeat_factor;
+                /* beta/gate are indexed per value head (DT_RANK == SSM_V_HEADS),
+                 * matching the forward pass. */
+                int kh = vh;
                 float bg = save->beta_flat[s * DT_RANK + kh];
                 float d_bg = d_beta_head[s * SSM_V_HEADS + vh];
                 float db_sigmoid = bg * (1.0f - bg);

@@ -108,6 +108,7 @@ int main() {
     float *x = NULL;
     int B, T;
     ssm_layer_weights w;
+    memset(&w, 0, sizeof(w));
     float *expected = NULL;
 
     printf("=== Nested SSM Forward Test ===\n\n");
