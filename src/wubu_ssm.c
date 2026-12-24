@@ -176,6 +176,35 @@ static inline void avx2_hq(const float *h, const float *q, float *out) {
 
 // SSM L2 norm epsilon — read from GGUF config (should be 1e-6 for Qwen3.6)
 
+
+/* Float-weight projection for callers that supply F32 weights and no
+ * quantized blob (the nested-SSM / Poincare-SSM test vectors), or that set
+ * f32_mode. Layout is the test/NumPy layout [n_rows, n_cols]:
+ *   out[s, j] = sum_i x[s, i] * W[i * n_cols + j]
+ * which is what wubu_nested_ssm_forward uses for the same pointers. */
+static int ssm_use_f32(const ssm_layer_weights *w, const float *W_f32,
+                       const uint8_t *W_q, int weight_type) {
+    if (!W_f32) return 0;
+    if (w->f32_mode) return 1;
+    if (!W_q) return 1;
+    if (weight_type == GGML_TYPE_F32) return 1;
+    return 0;
+}
+static void ssm_f32_proj(const float *x, int N, int n_rows, int n_cols,
+                         const float *W, float *out) {
+    #pragma omp parallel for if(N * n_cols > 64)
+    for (int s = 0; s < N; s++) {
+        const float *x_s = x + (int64_t)s * n_rows;
+        float *o_s = out + (int64_t)s * n_cols;
+        for (int j = 0; j < n_cols; j++) {
+            double sum = 0.0;
+            for (int i = 0; i < n_rows; i++)
+                sum += (double)x_s[i] * (double)W[(int64_t)i * n_cols + j];
+            o_s[j] = (float)sum;
+        }
+    }
+}
+
 // Centralized quantized matmul dispatch for SSM/GQA projections.
 // If quantized weight (W_q) is available and type is not F32, uses quantized_matmul.
 // Otherwise falls back to the provided F32 weight with a column loop.
@@ -331,6 +360,10 @@ void wubu_ssm_forward(const float *x, int B, int T,
         memcpy(qkv_all, gpu_qkv, (size_t)N * C * sizeof(float));
         memcpy(z_all, gpu_z, (size_t)N * VALUE_DIM * sizeof(float));
         if (dd) printf("  [SSM] Using GPU projections\n");
+    } else if (ssm_use_f32(w, w->attn_qkv_weight, w->attn_qkv_weight_q, w->attn_qkv_weight_type) &&
+               ssm_use_f32(w, w->attn_gate_weight, w->attn_gate_weight_q, w->attn_gate_weight_type)) {
+        ssm_f32_proj(x, N, D_MODEL, C, w->attn_qkv_weight, qkv_all);
+        ssm_f32_proj(x, N, D_MODEL, VALUE_DIM, w->attn_gate_weight, z_all);
     } else if (N > 1) {
             // Batched prefill: quantize all tokens, weight read once from RAM
             quantized_matmul_batched(x,
@@ -368,8 +401,8 @@ void wubu_ssm_forward(const float *x, int B, int T,
         for (int j = 0; j < DT_RANK; j++) {
             float sum_b = 0.0f, sum_a = 0.0f;
             for (int i = 0; i < D_MODEL; i++) {
-                sum_b += x_s[i] * w->ssm_beta_weight[i + j * D_MODEL];
-                sum_a += x_s[i] * w->ssm_alpha_weight[i + j * D_MODEL];
+                sum_b += x_s[i] * w->ssm_beta_weight[i * DT_RANK + j];
+                sum_a += x_s[i] * w->ssm_alpha_weight[i * DT_RANK + j];
             }
             beta_s[j] = sum_b;
             alpha_s[j] = sum_a;
@@ -979,6 +1012,11 @@ void wubu_poincare_ssm_forward(const float *x, int B, int T,
     block_q8_K *ssm_q8 = (block_q8_K *)ssm_q8_buf;
     if (!ssm_q8_buf) { fprintf(stderr, "SSM forward: q8 alloc failed\n"); goto cleanup_p; }
     
+    if (ssm_use_f32(w, w->attn_qkv_weight, w->attn_qkv_weight_q, w->attn_qkv_weight_type) &&
+        ssm_use_f32(w, w->attn_gate_weight, w->attn_gate_weight_q, w->attn_gate_weight_type)) {
+        ssm_f32_proj(x, N, D_MODEL, C, w->attn_qkv_weight, qkv_all);
+        ssm_f32_proj(x, N, D_MODEL, VALUE_DIM, w->attn_gate_weight, z_all);
+    } else
     for (int s = 0; s < N; s++) {
         const float *x_s = x + s * D_MODEL;
         // Quantize once
@@ -1002,8 +1040,8 @@ void wubu_poincare_ssm_forward(const float *x, int B, int T,
         for (int j = 0; j < DT_RANK; j++) {
             float sum_b = 0.0f, sum_a = 0.0f;
             for (int i = 0; i < D_MODEL; i++) {
-                sum_b += x_s[i] * w->ssm_beta_weight[i + j * D_MODEL];
-                sum_a += x_s[i] * w->ssm_alpha_weight[i + j * D_MODEL];
+                sum_b += x_s[i] * w->ssm_beta_weight[i * DT_RANK + j];
+                sum_a += x_s[i] * w->ssm_alpha_weight[i * DT_RANK + j];
             }
             beta_s[j] = sum_b;
             alpha_s[j] = sum_a;
@@ -1194,6 +1232,9 @@ void wubu_poincare_ssm_forward(const float *x, int B, int T,
         }
     }
     
+    if (ssm_use_f32(w, w->ssm_out_weight, w->ssm_out_weight_q, w->ssm_out_weight_type)) {
+        ssm_f32_proj(delta_out, N, VALUE_DIM, D_MODEL, w->ssm_out_weight, output);
+    } else
     for (int s = 0; s < N; s++) {
         proj_matmul(delta_out + s * VALUE_DIM, VALUE_DIM, D_MODEL,
                     w->ssm_out_weight, w->ssm_out_weight_q, w->ssm_out_weight_type,

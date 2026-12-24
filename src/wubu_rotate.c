@@ -4,6 +4,7 @@
  */
 #include "wubu_rotate.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 int wubu_pow2_floor(int n) {
