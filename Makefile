@@ -627,38 +627,38 @@ inkling_gen: tools/inkling_gen.c tools/inkling_gen_io.c src/quant/wubu_iq2_panel
              src/wubu_wall.c
 	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl -lvulkan
 
-test_nested_ssm: tools/tests/test_nested_ssm.c $(CORE_OBJ)
+test_nested_ssm: tools/tests/test_nested_ssm.c $(CORE_OBJ) src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_nested_ssm_backward: tools/tests/test_nested_ssm_backward.c $(CORE_OBJ)
+test_nested_ssm_backward: tools/tests/test_nested_ssm_backward.c $(CORE_OBJ) src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 
-test_poincare_gqa: tools/tests/test_poincare_gqa.c $(CORE_OBJ)
+test_poincare_gqa: tools/tests/test_poincare_gqa.c $(CORE_OBJ) src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_poincare_kv_cache: tools/tests/test_poincare_kv_cache.c $(CORE_OBJ)
+test_poincare_kv_cache: tools/tests/test_poincare_kv_cache.c $(CORE_OBJ) src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_pga_backward: tools/tests/test_pga_backward.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_mobius_linear: tools/tests/test_mobius_linear.c $(CORE_OBJ)
+test_mobius_linear: tools/tests/test_mobius_linear.c $(CORE_OBJ) src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_hyperbolic_output_proj: tools/tests/test_hyperbolic_output_proj.c $(CORE_OBJ)
+test_hyperbolic_output_proj: tools/tests/test_hyperbolic_output_proj.c $(CORE_OBJ) src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_gpu_layers: tools/tests/test_gpu_layers.c $(CORE_OBJ) $(CUDA_OBJ) src/bench.o
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-test_gyrate: tools/tests/test_gyrate.c src/wubu_mobius.o src/wubu_mobius_gyrate.o
+test_gyrate: tools/tests/test_gyrate.c src/wubu_mobius.o src/wubu_mobius_gyrate.o src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_poincare_router_backward: tools/tests/test_poincare_router_backward.c $(CORE_OBJ) src/moe/wubu_moe_hyperbolic_backward.o
+test_poincare_router_backward: tools/tests/test_poincare_router_backward.c $(CORE_OBJ) src/moe/wubu_moe_hyperbolic_backward.o src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_nested_moe_router_backward: tools/tests/test_nested_moe_router_backward.c $(CORE_OBJ) src/moe/wubu_moe_hyperbolic_backward.o
+test_nested_moe_router_backward: tools/tests/test_nested_moe_router_backward.c $(CORE_OBJ) src/moe/wubu_moe_hyperbolic_backward.o src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_tokenizer: tools/tests/test_tokenizer.c src/wubu_tokenizer.o src/quant/gguf_reader.o
@@ -710,7 +710,7 @@ test_model: tools/tests/test_model.c $(MODEL_OBJ)
 test_moe: tools/tests/test_moe.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_moe_hyperbolic: tools/tests/test_moe_hyperbolic.c $(CORE_OBJ)
+test_moe_hyperbolic: tools/tests/test_moe_hyperbolic.c $(CORE_OBJ) src/wubu_dry.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_expert_residency: tools/tests/test_expert_residency.c src/moe/wubu_expert_residency.c

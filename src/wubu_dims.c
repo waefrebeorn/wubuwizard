@@ -8,6 +8,14 @@
 
 wubu_dims_t WUBU_DIMS = {0};
 
+/* Runtime dims used to stay zero until a model was loaded or the host called
+ * wubu_dims_default(). Unit tests that never load a model then ran with
+ * D_MODEL = 0 and could pass vacuously. Boot with the documented defaults;
+ * a model load still overwrites them through wubu_dims_set(). */
+__attribute__((constructor)) static void wubu_dims_boot_defaults(void) {
+    if (WUBU_DIMS.d_model == 0) wubu_dims_default();
+}
+
 void wubu_dims_set(const wubu_dims_t *d) {
     if (!d) return;
     WUBU_DIMS = *d;

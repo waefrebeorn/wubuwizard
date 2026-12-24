@@ -122,7 +122,7 @@ int main(void) {
     printf("\nRunning Euclidean GQA...\n");
     memset(output_euclidean, 0, N * D_MODEL * sizeof(float));
     wubu_gqa_forward(x, B, T, &w, D_MODEL, output_euclidean,
-                      NULL, NULL, 0, NULL, NULL, w.head_dim, w.q_heads, w.kv_heads);
+                      NULL, NULL, 0, NULL, NULL, GQA_HEAD_DIM, GQA_Q_HEADS, GQA_KV_HEADS);
 
     // Check Euclidean output for NaN (informational only)
     int euclidean_nan = 0;
@@ -221,6 +221,20 @@ int main(void) {
         printf("FAIL — extreme values detected\n");
     }
 
+    /* A zero output used to pass: NaN/finite/range checks are all true of zeros,
+     * and with D_MODEL == 0 the loops never ran. Require real dimensions and a
+     * nonzero Euclidean reference and Poincare output. */
+    int dims_ok = (D_MODEL > 0 && q_dim > 0 && kv_dim > 0);
+    int euc_nonzero = 0, poi_nonzero = 0;
+    for (int i = 0; i < N * D_MODEL; i++) {
+        if (output_euclidean[i] != 0.0f) euc_nonzero = 1;
+        if (output_poincare[i] != 0.0f) poi_nonzero = 1;
+    }
+    printf("Test 5 (Dims):     %s — D_MODEL=%d q_dim=%d kv_dim=%d\n",
+           dims_ok ? "PASS" : "FAIL", D_MODEL, q_dim, kv_dim);
+    printf("Test 6 (Nonzero):  %s — Euclidean nonzero=%d, Poincare nonzero=%d\n",
+           (euc_nonzero && poi_nonzero) ? "PASS" : "FAIL", euc_nonzero, poi_nonzero);
+
     // ========== Cleanup ==========
     free(w.attn_q_weight);
     free(w.attn_k_weight);
@@ -232,7 +246,8 @@ int main(void) {
     free(output_euclidean);
     free(output_poincare);
 
-    int passed = (poincare_nan == 0) && (poincare_inf == 0) && same_size && in_range;
+    int passed = (poincare_nan == 0) && (poincare_inf == 0) && same_size && in_range
+                 && dims_ok && euc_nonzero && poi_nonzero;
     if (passed) {
         printf("\n=== ALL TESTS PASSED ===\n");
         return 0;

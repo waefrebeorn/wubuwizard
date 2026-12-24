@@ -4,6 +4,7 @@
 #include "wubu_nest.h"
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 wubu_quat_t wubu_quat_mul(wubu_quat_t a, wubu_quat_t b)
 {
@@ -55,7 +56,10 @@ void wubu_nest_transition(wubu_quat_t rot, const float *v_src, int n_src,
                           int n_dst, float *v_dst)
 {
     /* rotate the source (if n_src >= 4; else pad) */
-    float vr[8], v4[4] = { 0, 0, 0, 0 };
+    /* vr used to be a fixed float[8], which overflowed for n_src > 8. */
+    float *vr = (float *)malloc((size_t)(n_src > 0 ? n_src : 1) * sizeof(float));
+    if (!vr) return;
+    float v4[4] = { 0, 0, 0, 0 };
     for (int i = 0; i < n_src && i < 4; i++) v4[i] = v_src[i];
     wubu_quat_rotate_vec(rot, v4, v4);
     for (int i = 0; i < n_src && i < 4; i++) vr[i] = v4[i];
@@ -67,6 +71,7 @@ void wubu_nest_transition(wubu_quat_t rot, const float *v_src, int n_src,
         for (int i = 0; i < n_src; i++) acc += row[i] * vr[i];
         v_dst[o] = tanhf(acc);
     }
+    free(vr);
 }
 
 void wubu_nest_relative(const float *v, const float *v_boundary,
@@ -81,7 +86,9 @@ void wubu_nest_descriptor_flow(wubu_quat_t rot, const float *ld_src, int n,
 {
     /* the descriptor rotates with the data, maps, then σ_i is appended
      * as the last context dimension (the spread context pass) */
-    float v4[4] = { 0, 0, 0, 0 }, vr[8];
+    float v4[4] = { 0, 0, 0, 0 };
+    float *vr = (float *)malloc((size_t)(n > 0 ? n : 1) * sizeof(float));
+    if (!vr) return;
     for (int i = 0; i < n && i < 4; i++) v4[i] = ld_src[i];
     wubu_quat_rotate_vec(rot, v4, v4);
     for (int i = 0; i < n && i < 4; i++) vr[i] = v4[i];
@@ -93,4 +100,5 @@ void wubu_nest_descriptor_flow(wubu_quat_t rot, const float *ld_src, int n,
         ld_dst[o] = tanhf(acc);
     }
     if (n_dst > 0) ld_dst[n_dst - 1] = sigma;
+    free(vr);
 }

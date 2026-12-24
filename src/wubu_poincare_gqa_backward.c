@@ -790,7 +790,13 @@ void wubu_poincare_gqa_forward_save(const float *x, int B, int T,
                     // Combined array: [cached(0..cache_ptr->current_T-1) | new(b*T..b*T+T-1)]
                     // Query at effective position q_eff = cache_ptr->current_T + b*T + t_q
                     // Attends to all tokens [0 .. q_eff] (causal)
-                    int q_eff = cache_ptr->current_T + b * T + t_q;
+                    /* current_T was already advanced to cached_before + T when the new
+                       tokens were appended, so subtract T to recover the count of
+                       tokens that were cached before this call. Using current_T
+                       directly double-counted the new tokens and read past the
+                       combined [cached | new] buffer. */
+                    int cached_before = cache_ptr->current_T - T;
+                    int q_eff = cached_before + b * T + t_q;
                     for (int t_k = 0; t_k <= q_eff; t_k++) {
                         const float *k_ball = K_ball_for_attn +
                             (t_k * GQA_KV_HEADS + h_kv) * GQA_HEAD_DIM;
